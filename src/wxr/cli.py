@@ -17,6 +17,10 @@
     wxr html          生成可离线浏览的静态页
     wxr persona       语言画像（统计 + prompt）
     wxr serve         静态页 + 搜索服务（:8765）
+    wxr sendapi       收发服务 + 控制台（:8779）
+
+    wxr agent <op>    进程内 agent：ping / status / locate / resolve / hook / capture / tree / log
+    wxr send --chat <名字> --text <正文>   发消息（走 agent，进程内槽调用）
     wxr pipeline <name> [args...]   直接跑任一 pipeline 模块
 """
 from __future__ import annotations
@@ -26,6 +30,7 @@ import os
 import datetime as _dt
 import pathlib
 import runpy
+import json
 import sys
 
 from . import config as cfg
@@ -40,6 +45,7 @@ DELEGATES = {
     "daily": "wxr.daily",
     "skill": "wxr.make_skill",
     "web": "wxr.web.server",
+    "sendapi": "wxr.sendapi",
     "serve": "wxr.pipeline.serve",
 }
 
@@ -167,6 +173,31 @@ def cmd_persona(a) -> int:
     return 0
 
 
+def cmd_agent(a) -> int:
+    from . import agent as A
+    op = a.op
+    try:
+        if op == "send":
+            d = A.send(a.chat or "", a.text or "", dry=a.dry, action=a.action,
+                       switch_chat=bool(a.switch_chat))
+        else:
+            d = A.call(op, timeout=a.timeout)
+    except A.AgentError as e:
+        print(f"agent[{op}] 失败（code={e.code}）：{e}")
+        if e.code == 7:
+            print("提示：dylib 注入后需要重启微信；见 docs/SEND_DESIGN.md §9")
+        return 2
+    print(json.dumps(d, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_send(a) -> int:
+    from . import core
+    r = core.send(a.chat, a.text, dry=a.dry)
+    print(json.dumps(r, ensure_ascii=False, indent=2))
+    return 0 if r.get("ok") else 1
+
+
 def cmd_pipeline(a) -> int:
     if a.name not in PIPELINES:
         print(f"未知 pipeline：{a.name}（可选：{', '.join(sorted(PIPELINES))}）")
@@ -205,6 +236,20 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--days", type=int, default=90)
     s.add_argument("--limit", type=int, default=50)
 
+    s = add("agent", cmd_agent, "进程内 agent（需注入 dylib）")
+    s.add_argument("op", choices=["ping", "status", "locate", "resolve", "hook", "capture", "tree", "log", "send"])
+    s.add_argument("--chat")
+    s.add_argument("--text")
+    s.add_argument("--dry", action="store_true")
+    s.add_argument("--switch-chat", action="store_true")
+    s.add_argument("--action", type=int, default=0)
+    s.add_argument("--timeout", type=float, default=20.0)
+
+    s = add("send", cmd_send, "发消息（agent 优先，回落到文件队列）")
+    s.add_argument("--chat", required=True)
+    s.add_argument("--text", required=True)
+    s.add_argument("--dry", action="store_true")
+
     s = add("export", cmd_export, "解密全部库并汇总")
     s = add("html", cmd_html, "生成静态聊天页")
     s.add_argument("--no-moments", action="store_true")
@@ -223,6 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
                         ("daily", "当日统计"),
                         ("skill", "生成回复风格 skill"),
                         ("web", "本地助手服务 :8777"),
+                        ("sendapi", "收发服务 :8779（发消息 / 订阅新消息）"),
                         ("serve", "静态页搜索服务 :8765")]:
         sub.add_parser(name, help=help_, add_help=False)
     return p

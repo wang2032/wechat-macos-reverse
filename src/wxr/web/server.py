@@ -178,6 +178,13 @@ class H(BaseHTTPRequestHandler):
         try:
             if u.path in ("/", "/index.html"):
                 return self._html(UI.read_text())
+            if u.path == "/api/agent":
+                from .. import agent as A
+                op = g("op", "status")
+                try:
+                    return self._json({"ok": True, "op": op, "data": A.call(op, 20.0)})
+                except A.AgentError as e:
+                    return self._json({"ok": False, "op": op, "code": e.code, "error": str(e)})
             if u.path == "/api/status":
                 ax = core.ax_status()
                 return self._json({

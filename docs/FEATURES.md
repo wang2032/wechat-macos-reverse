@@ -24,7 +24,7 @@
 | 14 | DSH 插件页面（侧栏「微信记录」） | `plugins/dsh/` → `:8778` | 🟡 |
 | 15 | OpenClaw 工具 `wx_chat` / `wx_digest` | `integrations/openclaw/` | 🟡 |
 | 16 | 静态搜索服务 | `wxr serve` → `:8765` | 🟡 |
-| 17 | 在微信里替人发消息 | `experiments/send/` | ❌ |
+| 17 | 在微信里替人发消息 | `make agent` + `wxr send` | 🟡 |
 | 18 | 解密图片 / 语音 / 视频附件 | — | ❌ |
 | 19 | Windows / 手机端 | — | ❌ |
 

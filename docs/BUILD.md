@@ -57,13 +57,24 @@ network、temporary-exception 等，用 `codesign -d --entitlements :- /Applicat
 
 重签时不要加 `--options runtime`，否则 hardened runtime 会挡 DYLD 注入。
 
+## 发送 agent（4.2）
+
+```bash
+make agent            # build/wxagent.dylib（arm64，ad-hoc 签名）
+make probe            # 静态自校验：读 wechat.dylib 验证 Send 槽定位，不连微信
+make agent-install    # 复制 + 重签一份到 ~/Applications/WeChat-wxr.app
+make agent-run        # 带 DYLD_INSERT_LIBRARIES 启动副本
+wxr agent ping        # 起来之后自检
+```
+
+dylib 只用 `disable-library-validation` + `get-task-allow`（见 `tools/wxagent.entitlements`），
+不碰微信原有 entitlements；重签后登录态可能失效，需要重新扫码。
+
 ## 其他小工具
 
 ```bash
 cc -O2 -o memgrep tools/memgrep.c      && codesign -f -s - --entitlements docs/entitlements.devtool.plist memgrep
-cc -O2 -o keytest tools/keytest.c      -lsqlcipher
 cc -O2 -o scan_keys tools/scan_keys.c  && codesign -f -s - --entitlements docs/entitlements.devtool.plist scan_keys
-cc -O2 -o ptry tools/ptry.c            && codesign -f -s - --entitlements docs/entitlements.devtool.plist ptry
 ```
 
 `entitlements.devtool.plist` 只要两个键：

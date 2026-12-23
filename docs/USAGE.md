@@ -62,6 +62,27 @@ DB="$HOME/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/
 ### 场景 A：我就想查「某人上周说了什么」
 
 ```bash
+# 收发服务（主入口）：控制台 + HTTP API，发消息不需要账号密钥
+python3 -m wxr.sendapi                   # http://127.0.0.1:8779
+python3 -m wxr.sendapi --port 9000 --token <t>
+curl -s localhost:8779/health
+curl -s -X POST localhost:8779/api/send -H 'Content-Type: application/json' \
+     -d '{"chat":"文件传输助手","text":"hello"}'
+curl -s  'localhost:8779/api/chats'                # 会话列表
+curl -s  'localhost:8779/api/contacts?q=球&kind=group'  # 联系人/群
+curl -s  'localhost:8779/api/messages?chat=汉阳菜鸟群&limit=20'  # chat 可以是备注名/群名/wxid
+curl -s  'localhost:8779/api/messages?chat=汉阳菜鸟群&limit=20&before=55540'  # 翻上一页（next_before 游标）
+curl -s  'localhost:8779/api/search?q=羽毛球&days=7'            # 全文搜索
+curl -sN 'localhost:8779/api/events'               # SSE：全部会话（hello/backfill/activity/message）
+curl -sN 'localhost:8779/api/events?chat=项目群'    # SSE：只看一个会话
+
+# 发送侧（需要先 make agent-install / agent-run，见 docs/SEND_DESIGN.md §9）
+wxr agent ping                     # agent 在不在、微信版本
+wxr agent status                   # 是否已定位到输入框（object_ready）
+wxr agent tree                     # 会话视图 + 输入框的真实类名
+wxr send --chat 文件传输助手 --text "wxr selftest"
+wxr send --chat 项目群 --text "明天十点" --dry    # 只定位不发
+
 wxr ask --who "老婆" --days 7
 wxr ask --who "羽毛球" --yesterday --ask "最后定的是几点"
 wxr ask --who "项目群" --by 老王 --from 2026-10-20 --to 2026-11-15
@@ -162,3 +183,15 @@ wxr skill                            # → ~/.cache/wxr/skill.md（当 system pr
 - 不含发送、不含协议层调用、不含云端接口
 - 解密后的数据是你的隐私：别提交进 git，别传到公共网盘
 - 改签副本记得删，用完换回官方客户端
+
+## 本地收发服务的接口
+
+`:8779` 的端点、参数、返回字段、SSE 事件、错误码与 curl 示例都在 [`API.md`](API.md)：
+
+```bash
+make serve-send
+curl -s localhost:8779/health
+curl -s 'localhost:8779/api/events' -N          # 全局实时流
+curl -s -X POST localhost:8779/api/send -H 'Content-Type: application/json' \
+     -d '{"chat":"文件传输助手","text":"hi"}'
+```

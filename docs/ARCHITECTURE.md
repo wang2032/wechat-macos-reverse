@@ -31,7 +31,9 @@
 | `src/wxr/config.py` | 账号、密钥、所有路径。**唯一**允许读配置文件的地方 |
 | `src/wxr/wx.py` | APFS 克隆快照、`wxq` 只读查询、zstd 解压、联系人/会话名 |
 | `src/wxr/zstd.py` | ctypes 调系统 `libzstd`，解 `WCDB_CT=4` 的正文 |
-| `src/wxr/core.py` | 会话语义：`chat_list` / `messages` / `names` / `me` / 发送 |
+| `src/wxr/core.py` | 会话语义：`chat_list` / `messages` / `names` / `me` / 发送（agent 优先，回落文件队列） |
+| `src/wxr/agent.py` | 进程内 agent 客户端：AF_UNIX + JSON lines，调 `send`/`status`/`tree` 等 |
+| `src/wxr/sendapi.py` | 收发服务（:8779）：HTTP/SSE，单独进程，只做通道 |
 | `src/wxr/llm.py` | 模型调用（OpenAI 兼容 / Anthropic），失败回落到本地规则 |
 | `src/wxr/chatquery.py` | 「谁 + 时间 + 谁说的」检索 + 总结 |
 | `src/wxr/digest.py` | 某天「我参与过」的日报 |

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- 只为了允许 DYLD_INSERT_LIBRARIES 加载我们自己的 dylib -->
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+    <!-- 方便 lldb / dtrace 观察；不需要调试时也可以删掉 -->
+    <key>com.apple.security.get-task-allow</key>
+    <true/>
+</dict>
+</plist>

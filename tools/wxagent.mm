@@ -1,0 +1,3030 @@
+// wxagent.dylib —— 注入微信主进程，直接调用 Qt 槽发消息（不需要辅助功能授权）
+//
+// 分析：docs/SEND_ANALYSIS.md    设计：docs/SEND_DESIGN.md
+//
+// 编译：
+//   make agent        → build/wxagent.dylib   (arm64e)
+//   make wxprobe      → build/wxprobe         (静态自校验，不注入)
+//   ./build/wxprobe /tmp/wxre/wechat_arm64.dylib
+//
+// 协议：AF_UNIX，行分隔 JSON，socket 在微信容器 tmp/wxagent.sock
+//   → {"id":"1","op":"ping"}
+//   ← {"id":"1","ok":true,"code":0,"data":{...}}
+// 旧的文件协议（wxsend.cmd / wxsend.out）保留为兼容回退。
+
+#import <Cocoa/Cocoa.h>
+#include <objc/runtime.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+// ═══════════════════════════ 地址空间 ═══════════════════════════
+// 统一坐标：live 模式 = 运行时地址（段 va 已加 slide）；static 模式 = 文件 vmaddr。
+
+struct Seg { char name[24]; uint64_t va, size, off; int is_text; };
+
+static Seg      g_seg[48];
+static int      g_nseg;
+static bool     g_live;
+static uint64_t g_slide;
+static char     g_build[32];
+static vm_map_t g_task;
+static uint8_t *g_file;                 // static: 整文件
+static uint64_t g_filelen;
+
+struct Snap { Seg *seg; uint8_t *buf; };
+static Snap g_snap[10];
+static int  g_nsnap;
+
+static Seg *seg_of(const char *nm) {
+    for (int i = 0; i < g_nseg; i++) if (!strcmp(g_seg[i].name, nm)) return &g_seg[i];
+    return NULL;
+}
+static bool in_named(const char *nm, uint64_t p) {
+    for (int i = 0; i < g_nseg; i++) {
+        Seg &s = g_seg[i];
+        if (strcmp(s.name, nm)) continue;
+        if (p >= s.va && p < s.va + s.size) return true;
+    }
+    return false;
+}
+// Qt 的 QMetaObject / vtable 落在 __const / __DATA_CONST
+static struct { uint64_t lo, hi; } g_scratch[8]; static int g_scratch_n = 0;   // 本进程自己的扫描缓冲，必须跳过
+static uint64_t g_self_lo = 0, g_self_hi = 0;
+static void note_scratch(void *p, size_t n) { g_self_lo=(uint64_t)p; g_self_hi=g_self_lo+n; if (g_scratch_n<8) { g_scratch[g_scratch_n].lo=g_self_lo; g_scratch[g_scratch_n].hi=g_self_hi; g_scratch_n++; } }
+
+static bool is_self_region(uint64_t a, uint64_t size) {
+    for (int i = 0; i < g_scratch_n; i++)
+        if (a <= g_scratch[i].hi && a + size >= g_scratch[i].lo) return true;
+    return false;
+}
+
+static bool in_rodata(uint64_t p) {
+    return in_named("__const", p) || in_named("__DATA_CONST", p);
+}
+
+static bool raw_live_read(uint64_t addr, void *dst, size_t n) {
+    mach_vm_size_t out = 0;
+    kern_return_t kr = mach_vm_read_overwrite(g_task, (mach_vm_address_t)addr, n,
+                                              (mach_vm_address_t)dst, &out);
+    return kr == KERN_SUCCESS && out == n;
+}
+
+static bool rd(uint64_t va, void *dst, size_t n) {
+    for (int i = 0; i < g_nsnap; i++) {
+        Seg *g = g_snap[i].seg;
+        if (va >= g->va && va + n <= g->va + g->size) {
+            memcpy(dst, g_snap[i].buf + (va - g->va), n);
+            return true;
+        }
+    }
+    if (!g_live) {
+        for (int i = 0; i < g_nseg; i++) {
+            Seg &s = g_seg[i];
+            if (!s.size) continue;
+            if (va >= s.va && va + n <= s.va + s.size) {
+                memcpy(dst, g_file + s.off + (va - s.va), n); return true;
+            }
+        }
+        return false;
+    }
+    return raw_live_read(va, dst, n);
+}
+
+static uint64_t rd64(uint64_t va) { uint64_t v = 0; return rd(va, &v, 8) ? v : 0; }
+static uint32_t rd32(uint64_t va) { uint32_t v = 0; return rd(va, &v, 4) ? v : 0; }
+static uint16_t rd16p(uint64_t va) { uint16_t v = 0; return rd(va, &v, 2) ? v : 0; }
+
+static bool in_img(uint64_t p) {
+    if (!p) return false;
+    for (int i = 0; i < g_nseg; i++)
+        if (p >= g_seg[i].va && p < g_seg[i].va + g_seg[i].size) return true;
+    return false;
+}
+static bool in_text(uint64_t p) {
+    for (int i = 0; i < g_nseg; i++)
+        if (g_seg[i].is_text && p >= g_seg[i].va && p < g_seg[i].va + g_seg[i].size) return true;
+    return false;
+}
+
+// ═══════════════════════════ Mach-O ═══════════════════════════
+static void parse_macho(const uint8_t *base, bool from_file) {
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)base;
+    if (mh->magic != MH_MAGIC_64) return;
+    const uint8_t *p = base + sizeof(*mh);
+    for (uint32_t i = 0; i < mh->ncmds && i < 8192; i++) {
+        const struct load_command *lc = (const struct load_command *)p;
+        if (lc->cmdsize < 8) break;
+        if (lc->cmd == LC_SEGMENT_64 && g_nseg < 46) {
+            const struct segment_command_64 *sc = (const struct segment_command_64 *)p;
+            Seg &s = g_seg[g_nseg];
+            snprintf(s.name, sizeof s.name, "%.23s", sc->segname);
+            s.va = sc->vmaddr; s.size = sc->vmsize; s.off = sc->fileoff; s.is_text = 0;
+            g_nseg++;
+            for (uint32_t j = 0; j < sc->nsects && g_nseg < 46; j++) {
+                const struct section_64 *t =
+                    (const struct section_64 *)((const uint8_t *)sc + sizeof(struct segment_command_64)
+                                                + j * sizeof(struct section_64));
+                if (!strcmp(t->sectname, "__text") || !strcmp(t->sectname, "__const")) {
+                    Seg &x = g_seg[g_nseg++];
+                    snprintf(x.name, sizeof x.name, "%.23s", t->sectname);
+                    x.va = t->addr; x.size = t->size; x.off = t->offset;
+                    x.is_text = !strcmp(t->sectname, "__text");
+                }
+            }
+        }
+        p += lc->cmdsize;
+    }
+}
+
+static uint64_t clamp_size(uint64_t off, uint64_t size) {
+    if (g_live || !g_filelen) return size;
+    if (off >= g_filelen) return 0;
+    return (off + size > g_filelen) ? (g_filelen - off) : size;
+}
+
+static void snapshot(void) {
+    for (int i = 0; i < g_nseg && g_nsnap < 10; i++) {
+        Seg &s = g_seg[i];
+        bool want = !strcmp(s.name, "__const") || !strcmp(s.name, "__DATA_CONST")
+                 || !strcmp(s.name, "__DATA")  || !strcmp(s.name, "__DATAS");
+        if (!want) continue;
+        s.size = clamp_size(s.off, s.size);
+        if (!s.size || s.size > (256u << 20)) continue;
+        uint8_t *buf = (uint8_t *)malloc(s.size);
+        if (!buf) continue;
+        bool ok = g_live ? raw_live_read(s.va, buf, s.size)
+                         : (memcpy(buf, g_file + s.off, s.size), true);
+        if (!ok) { free(buf); continue; }
+        note_scratch(buf, s.size);
+        g_snap[g_nsnap].seg = &s;
+        g_snap[g_nsnap].buf = buf;
+        g_nsnap++;
+    }
+}
+
+// ═══════════════════════════ chained fixups（静态模式） ═══════════════════════════
+// arm64e 的 __DATA/__DATA_CONST 里指针是 dyld chained fixup 编码，不是绝对值。
+// 静态分析必须先还原，否则任何「指针相等」判断都会失败。运行时由 dyld 处理，无需关心。
+struct chained_starts { uint32_t size; uint16_t page_size; uint16_t pointer_format;
+                        uint64_t segment_offset; uint32_t max_valid_pointer;
+                        uint16_t page_count; uint16_t page_start[1]; };
+
+static void apply_fixups(void) {
+    if (g_live || !g_file) return;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)g_file;
+    const uint8_t *p = g_file + sizeof(*mh);
+    const struct linkedit_data_command *cf = NULL;
+    for (uint32_t i = 0; i < mh->ncmds && i < 8192; i++) {
+        const struct load_command *lc = (const struct load_command *)p;
+        if (lc->cmdsize < 8) break;
+        if (lc->cmd == LC_DYLD_CHAINED_FIXUPS) cf = (const struct linkedit_data_command *)p;
+        p += lc->cmdsize;
+    }
+    if (!cf) return;
+    const uint8_t *base = g_file + cf->dataoff;
+    uint32_t starts_off = *(const uint32_t *)(base + 4);
+    const uint8_t *si = base + starts_off;
+    uint32_t seg_count = *(const uint32_t *)si;
+    const uint32_t *seg_off = (const uint32_t *)(si + 4);
+    int patched = 0;
+    for (uint32_t s = 0; s < seg_count; s++) {
+        if (!seg_off[s]) continue;
+        const struct chained_starts *cs = (const struct chained_starts *)(si + seg_off[s]);
+        uint64_t segbase = cs->segment_offset;
+        for (uint16_t pg = 0; pg < cs->page_count; pg++) {
+            uint16_t ps = cs->page_start[pg];
+            if (ps == 0xFFFF) continue;
+            uint64_t loc = segbase + (uint64_t)pg * cs->page_size + ps;
+            for (int guard = 0; guard < 100000; guard++) {
+                // loc 是 vmaddr；换算到文件偏移
+                uint64_t foff = 0; bool mapped = false;
+                for (int k = 0; k < g_nseg; k++) {
+                    Seg &g = g_seg[k];
+                    if (g.is_text) continue;
+                    if (loc >= g.va && loc + 8 <= g.va + g.size) {
+                        foff = g.off + (loc - g.va); mapped = true; break;
+                    }
+                }
+                if (!mapped || foff + 8 > g_filelen) break;
+                uint64_t raw = *(const uint64_t *)(g_file + foff);
+                uint64_t val = 0; uint32_t next = 0; bool bound = false;
+                if (cs->pointer_format == 1) {                 // ARM64E
+                    val = raw & ((1ull << 43) - 1);
+                    next = (raw >> 51) & 0x7FF; bound = (raw >> 62) & 1;
+                } else if (cs->pointer_format == 2) {          // PTR_64
+                    val = raw & ((1ull << 36) - 1);
+                    next = (raw >> 51) & 0xFFF; bound = (raw >> 63) & 1;
+                } else if (cs->pointer_format == 6) {          // PTR_64_OFFSET
+                    val = raw & ((1ull << 36) - 1);
+                    next = (raw >> 51) & 0xFFF; bound = (raw >> 63) & 1;
+                } else {
+                    break;                                     // 未知格式，跳过本段
+                }
+                if (!bound) {
+                    // 写回快照（若该段已快照）
+                    for (int k = 0; k < g_nsnap; k++) {
+                        Seg *g = g_snap[k].seg;
+                        if (g->is_text) continue;
+                        if (loc >= g->va && loc + 8 <= g->va + g->size) {
+                            *(uint64_t *)(g_snap[k].buf + (loc - g->va)) = val;
+                            patched++;
+                            break;
+                        }
+                    }
+                    // 静态模式下 rd() 会优先读快照；无快照的段直接改文件映射不可写，忽略
+                }
+                if (!next) break;
+                loc += (uint64_t)next * 4;
+            }
+        }
+    }
+    fprintf(stderr, "== fixups: patched %d pointers\n", patched);
+}
+
+// ═══════════════════════════ Qt 元数据 ═══════════════════════════
+static bool printable_run(const uint8_t *b, int len, char *out, int outsz) {
+    for (int i = 0; i + 1 < len; i++) {
+        if (b[i] >= 0x20 && b[i] < 0x7f) {
+            int j = i;
+            while (j < len && b[j] >= 0x20 && b[j] < 0x7f) j++;
+            if (j - i >= 2) {
+                int n = (j - i < outsz - 1) ? j - i : outsz - 1;
+                memcpy(out, b + i, n); out[n] = 0; return true;
+            }
+            i = j;
+        }
+    }
+    return false;
+}
+
+// 前置声明（meta_string 定义在下方）
+static const char *meta_string(uint64_t src, uint32_t idx);
+static const char *vt_class(uint64_t vt, char *buf, int sz);
+static uint64_t vt_lookup(uint64_t vt, char *buf, int sz);
+
+static const char *class_name_of(uint64_t mo, char *buf, int sz) {
+    uint64_t sd = rd64(mo + 8);
+    if (!sd || !in_img(sd)) return NULL;
+    // 正路：stringdata[0] 就是类名
+    const char *nm = meta_string(sd, 0);
+    if (nm) {
+        snprintf(buf, sz, "%s", nm);
+        free((void *)nm);
+        return buf;
+    }
+    // 兜底：在 stringdata 块前 8KB 里找第一个像标识符的可打印串
+    uint8_t tmp[8192];
+    if (!rd(sd, tmp, sizeof tmp)) return NULL;
+    for (int i = 0; i + 1 < (int)sizeof tmp; i++) {
+        if (!((tmp[i] >= 'A' && tmp[i] <= 'Z') || (tmp[i] >= 'a' && tmp[i] <= 'z') || tmp[i] == '_')) continue;
+        int j = i;
+        while (j < (int)sizeof tmp && tmp[j] >= 0x20 && tmp[j] < 0x7f) j++;
+        if (j - i >= 2) {
+            int n = (j - i < sz - 1) ? j - i : sz - 1;
+            memcpy(buf, tmp + i, n); buf[n] = 0;
+            return buf;
+        }
+        i = j;
+    }
+    return NULL;
+}
+
+static uint64_t decode_adrp(uint64_t fn) {
+    // 在函数前 24 条指令里找 ADRP(+ADD|+LDR) 对，返回其目标地址
+    for (int k = 0; k < 24; k++) {
+        uint64_t at = fn + (uint64_t)k * 4;
+        uint32_t i0 = rd32(at);
+        if ((i0 & 0x9F000000) != 0x90000000) continue;
+        int64_t immlo = (i0 >> 29) & 3, immhi = (i0 >> 5) & 0x7FFFF;
+        int64_t imm = (immhi << 2) | immlo;
+        if (imm & (1 << 20)) imm -= (1 << 21);
+        uint64_t page = (at & ~0xFFFULL) + ((uint64_t)imm << 12);
+        int rd = (int)(i0 & 0x1F);
+        // 紧接着的一条用到同一寄存器的 ADD/LDR
+        for (int j = 1; j <= 2; j++) {
+            uint32_t i1 = rd32(at + (uint64_t)j * 4);
+            if ((int)((i1 >> 5) & 0x1F) != rd) continue;
+            if ((i1 & 0xFFC00000) == 0x91000000) {
+                uint64_t imm12 = (i1 >> 10) & 0xFFF;
+                if (i1 & (1u << 22)) imm12 <<= 12;
+                return page + imm12;
+            }
+            if ((i1 & 0xFFC00000) == 0xF9400000) {
+                uint64_t imm12 = ((i1 >> 10) & 0xFFF) * 8;
+                return rd64(page + imm12);
+            }
+        }
+    }
+    return 0;
+}
+
+struct QtClass { uint64_t metaobj, vtable, qt_metacall; int mo_idx; bool ok; };
+
+// 4.2.0 (build 270390) 的 mmui 输入类：静态 probe 已与运行态内存逐字段核对过。
+// 运行态那套"扫只读段反推 vtable"在 live 下会给出错误地址（见 SEND_DESIGN §5.3），
+// 所以已知类直接走 slide+常量，并用 stringdata 里的类名自校验。
+static bool meta_verify(uint64_t metaobj, const char *want) {
+    uint64_t sdata = rd64(metaobj + 8);
+    if (!sdata) return false;
+    uint32_t size = rd32(sdata + 4);
+    if (size != strlen(want)) return false;
+    int64_t off = (int64_t)rd64(sdata + 16);
+    uint64_t data = sdata + (uint64_t)off;
+    // 注意：这个构建里 stringdata 是 ASCII 的 char 序列（不是 Qt 文档里的 UTF-16），
+    // 已在 4.2.0/270390 运行态逐字确认（0x12ee163a0 = "mmui::ChatInputView\0OnSend\0…"）。
+    for (uint32_t i = 0; i < size; i++) {
+        char ch = 0;
+        if (!raw_live_read(data + i, &ch, 1)) return false;
+        if (ch != want[i]) return false;
+    }
+    return true;
+}
+
+static QtClass find_class_known(const char *want) {
+    // 全部由 `wxprobe <dylib> vt <Class>` 静态解出（chained fixups 已还原），可复现。
+    struct K { const char *nm; uint64_t mo, vt; };
+    static const struct K tab[] = {
+        {"mmui::ChatInputView",          0x94389a8, 0x9463fb0},
+        {"mmui::ChatInputField",         0x9438978, 0x9463a40},
+        {"mmui::ChatMasterView",         0x9438e28, 0x9468c08},
+        {"mmui::ChatSessionList",        0x9437568, 0x94693d0},
+        {"mmui::ChatSessionCell",        0x9438e58, 0x9468fe0},
+        {"mmui::ChatSessionCellViewModel", 0x9438fa8, 0x946ac08},
+        {"mmui::ChatMessagePage",        0x9438be8, 0x9466268},
+        {"mmui::ChatDetailView",         0x9438918, 0x94636c0},
+    };
+    QtClass r = {};
+    if (!g_live || !g_slide) return r;
+    for (size_t i = 0; i < sizeof tab / sizeof *tab; i++) {
+        if (strcmp(tab[i].nm, want)) continue;
+        r.metaobj = tab[i].mo + g_slide;
+        r.vtable = tab[i].vt + g_slide;
+        r.qt_metacall = rd64(r.vtable + 32);   // vtable[4] = qt_metacall
+        r.mo_idx = 2;
+        r.ok = meta_verify(r.metaobj, want);
+        return r;
+    }
+    return r;
+}
+
+static QtClass find_class(const char *want) {
+    QtClass k = find_class_known(want);
+    if (k.ok) return k;
+    QtClass r = {};
+    char nm[160];
+    // 1) 扫所有只读段找 QMetaObject
+    for (int si = 0; si < g_nsnap && !r.metaobj; si++) {
+        Seg *sg = g_snap[si].seg;
+        uint8_t *buf = g_snap[si].buf;
+        for (uint64_t off = 0; off + 48 < sg->size; off += 8) {
+            uint64_t sup = *(uint64_t *)(buf + off);
+            if (!sup || !in_img(sup)) continue;
+            if (!class_name_of(sg->va + off, nm, sizeof nm)) continue;
+            if (!strcmp(nm, want)) { r.metaobj = sg->va + off; break; }
+        }
+    }
+    if (!r.metaobj) return r;
+    // 2) 扫 vtable：v[0]==0 且某项解出 metaobj
+    for (int si = 0; si < g_nsnap; si++) {
+        Seg *sg = g_snap[si].seg;
+        uint64_t *w = (uint64_t *)g_snap[si].buf;
+        for (uint64_t off = 0; off + 112 < sg->size; off += 8) {
+            if (w[off / 8] != 0) continue;
+            if (!in_text(w[off / 8 + 1]) && !in_text(w[off / 8 + 2]) && !in_text(w[off / 8 + 3])) continue;
+            for (int i = 1; i <= 8; i++) {
+                uint64_t fn = w[off / 8 + i];
+                if (!in_text(fn)) continue;
+                if (decode_adrp(fn) == r.metaobj) {
+                    r.vtable = sg->va + off; r.mo_idx = i;
+                    r.qt_metacall = w[off / 8 + i + 2]; r.ok = true;
+                    return r;
+                }
+            }
+        }
+    }
+    return r;
+}
+
+static const char *meta_string(uint64_t src, uint32_t idx) {
+    for (int wide = 0; wide < 2; wide++) {
+        uint64_t esz = wide ? 16 : 24;
+        uint64_t a = src + (uint64_t)idx * esz;
+        uint8_t hdr[24] = {0};
+        if (!rd(a, hdr, (size_t)esz)) continue;
+        int32_t size = *(int32_t *)(hdr + 4);
+        int64_t off = wide ? *(int32_t *)(hdr + 12) : *(int64_t *)(hdr + 16);
+        if (size <= 0 || size > 400) continue;
+        uint64_t cand[2] = { a + (uint64_t)off, a + esz + (uint64_t)off };
+        for (int k = 0; k < 2; k++) {
+            if (!in_img(cand[k])) continue;
+            char buf[420];
+            if (!rd(cand[k], buf, size)) continue;
+            buf[size] = 0;
+            bool ok = true;
+            for (int i = 0; i < size; i++)
+                if ((unsigned char)buf[i] < 0x20 || (unsigned char)buf[i] > 0x7e) { ok = false; break; }
+            if (ok) return strdup(buf);
+        }
+    }
+    return NULL;
+}
+
+static int find_method(uint64_t mo, const char *name) {
+    // moc 的 qt_metacall 逐层减自己的 methodCount 再转给基类，所以传进去的 id 必须是
+    // 「从最派生类开始、跳过的所有类的方法数」+ 本类内的下标。
+    int base = 0;
+    for (int g = 0; g < 16 && mo; g++) {
+        uint64_t data = rd64(mo + 16), sdata = rd64(mo + 8);
+        if (data && in_img(data) && sdata && in_img(sdata)) {
+            int count = (int)rd32(data + 16);
+            uint32_t mdoff = rd32(data + 20) * 4;      // 注意：uint32 下标
+            if (count > 0 && count < 8192) {
+                for (int i = 0; i < count; i++) {
+                    const char *nm = meta_string(sdata, rd32(data + mdoff + (uint64_t)i * 20));
+                    if (!nm) continue;
+                    bool hit = !strcmp(nm, name);
+                    free((void *)nm);
+                    if (hit) return base + i;
+                }
+                base += count;
+            }
+        }
+        mo = rd64(mo);      // superdata
+    }
+    return -1;
+}
+
+static int method_argc(uint64_t mo, const char *name) {
+    for (int g = 0; g < 12 && mo; g++) {
+        uint64_t data = rd64(mo + 16), sdata = rd64(mo + 8);
+        if (data && in_img(data) && sdata && in_img(sdata)) {
+            int count = (int)rd32(data + 16);
+            uint32_t mdoff = rd32(data + 20) * 4;
+            for (int i = 0; i < count && i < 4096; i++) {
+                uint64_t e = data + mdoff + (uint64_t)i * 20;
+                const char *nm = meta_string(sdata, rd32(e));
+                if (!nm) continue;
+                bool hit = !strcmp(nm, name);
+                int argc = (int)rd32(e + 4);
+                free((void *)nm);
+                if (hit) return argc;
+            }
+        }
+        mo = rd64(mo);
+    }
+    return -1;
+}
+
+// ═══════════════════════════ 运行时对象 ═══════════════════════════
+static uint64_t g_hook_view = 0;
+static uint64_t g_orig_vt = 0;
+static uint64_t *g_shadow_vt_buf = NULL;
+
+static const char *obj_class(uint64_t obj, char *buf, int sz, QtClass *out) {
+    uint64_t vptr = rd64(obj);
+    if (g_hook_view && obj == g_hook_view && g_shadow_vt_buf && vptr == (uint64_t)(g_shadow_vt_buf + 2)) {
+        vptr = g_orig_vt;
+    }
+    if (!vptr || !in_rodata(vptr)) return NULL;
+    // 活体对象的 vptr 指向 vtable+0x10，所以 vptr[0] 即 metaObject()，必须从 i=0 扫起
+    for (int i = 0; i <= 8; i++) {
+        uint64_t fn = rd64(vptr + (uint64_t)i * 8);
+        if (!in_text(fn)) continue;
+        uint64_t mo = decode_adrp(fn);
+        if (!mo || !in_rodata(mo)) continue;
+        const char *nm = class_name_of(mo, buf, sz);
+        if (!nm) continue;
+        if (out) {
+            out->metaobj = mo; out->vtable = vptr; out->mo_idx = i; out->ok = true;
+            out->qt_metacall = rd64(vptr + (uint64_t)(i + 2) * 8);
+        }
+        return nm;
+    }
+    return NULL;
+}
+
+static uint64_t find_instance(uint64_t vtable, const char *want) {
+    // 多继承下 Qt 对象实例的 [0] 可能落在主 vtable 后的次级 vptr（如 +0x10）。
+    // 用 mach_vm_region（与 qobjs 相同）遍历堆区间，避免 mach_vm_region_recurse 陷入大量 submap 碎片。
+    static const uint64_t vt_offs[] = {0, 0x10, 0x8, 0x18, 0x20, 0x28};
+    static uint8_t sbuf[64 << 10];
+    uint64_t slo = (uint64_t)sbuf, shi = slo + sizeof sbuf;
+    mach_vm_address_t addr = 0;
+    int regions = 0;
+    while (regions++ < 20000) {
+        mach_vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj_name = MACH_PORT_NULL;
+        if (mach_vm_region(g_task, &addr, &size, VM_REGION_BASIC_INFO_64,
+                           (vm_region_info_t)&info, &cnt, &obj_name) != KERN_SUCCESS) break;
+        if (obj_name != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj_name);
+        if (!size) break;
+        if (addr <= shi && addr + size >= slo) { addr += size; continue; }
+        bool cand = !is_self_region(addr, size)
+                    && (info.protection & VM_PROT_WRITE) && !(info.protection & VM_PROT_EXECUTE)
+                    && addr >= 0x100000000ull && addr < 0x800000000000ull
+                    && size >= 16 && size <= (512ull << 20);
+        if (cand) {
+            mach_vm_address_t p = addr, end = addr + size;
+            while (p < end) {
+                size_t n = (size_t)((end - p) < (mach_vm_address_t)sizeof sbuf ? (end - p) : (mach_vm_address_t)sizeof sbuf);
+                memset(sbuf, 0, n);
+                if (!raw_live_read(p, sbuf, n)) { p += n; continue; }
+                for (size_t o = 0; o + 16 <= n; o += 8) {
+                    uint64_t w0 = *(uint64_t *)(sbuf + o);
+                    bool vt_hit = false;
+                    for (size_t vi = 0; vi < sizeof vt_offs / sizeof *vt_offs; vi++) {
+                        if (w0 == vtable + vt_offs[vi]) { vt_hit = true; break; }
+                    }
+                    if (!vt_hit) continue;
+                    uint64_t obj = p + o;
+                    uint64_t dp = rd64(obj + 8);
+                    if (!dp || (dp & 7) || rd64(dp + 8) != obj) continue;
+                    if (want) {
+                        char b[128];
+                        const char *nm2 = obj_class(obj, b, sizeof b, NULL);
+                        if (!nm2 || strcmp(nm2, want)) continue;
+                    }
+                    return obj;
+                }
+                p += n;
+            }
+        }
+        addr += size;
+    }
+    return 0;
+}
+
+// 诊断用：统计某个 vtable 在堆里有多少实例（不要求 d_ptr 校验通过也计入 loose）
+// 不预先求 vtable：直接看每个可疑对象的 vptr[2]（metaObject()）解出来的地址是否等于目标 metaobject。
+// 这是唯一不依赖 RTTI 的可靠判据（该构建没有任何 _ZTV/_ZTS）。
+static uint64_t g_dbg_bytes, g_dbg_dcwords, g_dbg_fails, g_dbg_cand, g_dbg_cand_name;
+
+static bool in_dc(uint64_t a) {
+    for (int i = 0; i < g_nseg; i++)
+        if (!strcmp(g_seg[i].name, "__DATA_CONST") || !strcmp(g_seg[i].name, "__const") ||
+            !strcmp(g_seg[i].name, "__DATAS")) {
+            if (a >= g_seg[i].va && a < g_seg[i].va + g_seg[i].size) return true;
+        }
+    return false;
+}
+
+static int scan_objects_by_meta(uint64_t mo, const char *want, uint64_t *firstOut, int *looseOut, int *regionsOut) {
+    g_dbg_bytes = g_dbg_dcwords = g_dbg_fails = g_dbg_cand = g_dbg_cand_name = 0;
+    mach_vm_address_t addr = 0;
+    int regions = 0, hits = 0, loose = 0;
+    uint64_t first = 0;
+    const size_t CH0 = 4 << 20, CHMIN = 64 << 10;
+    uint8_t *buf = (uint8_t *)malloc(CH0);
+    if (!buf) return 0;
+    note_scratch(buf, CH0);
+    while (regions < 20000) {
+        mach_vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object_name = MACH_PORT_NULL;
+        if (mach_vm_region(g_task, &addr, &size, VM_REGION_BASIC_INFO_64,
+                           (vm_region_info_t)&info, &cnt, &object_name) != KERN_SUCCESS) break;
+        if (object_name != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object_name);
+        regions++; g_dbg_cand++;
+        if (!size) break;
+        if (is_self_region(addr, size)) { addr += size; continue; }
+        bool cand = (info.protection & VM_PROT_WRITE) && !(info.protection & VM_PROT_EXECUTE);
+        if (cand) {
+            mach_vm_address_t a = addr, end = addr + size;
+            size_t CH = CH0;
+            while (a < end) {
+                size_t n = (size_t)((end - a) < (mach_vm_address_t)CH ? (end - a) : (mach_vm_address_t)CH);
+                if (!raw_live_read(a, buf, n)) {          // 洞或不可读：缩小块继续
+                    if (CH > CHMIN) { CH /= 2; continue; }
+                    a += CHMIN;
+                    continue;
+                }
+                g_dbg_bytes += n;
+                for (size_t o = 0; o + 8 <= n; o += 8) {
+                    uint64_t vptr = *(uint64_t *)(buf + o);
+                    if (!vptr || !in_dc(vptr)) continue;
+                    g_dbg_dcwords++;
+                    uint64_t fn = rd64(vptr + 16);        // vtable[2] 通常是 metaObject()
+                    bool match = false;
+                    if (fn && in_text(fn) && decode_adrp(fn) == mo + g_slide) { match = true; g_dbg_fails++; }
+                    else if (want) {                       // 兜底：按类名比对（metaObject 未必在 +16）
+                        char cls[120];
+                        uint64_t m2 = vt_lookup(vptr, cls, sizeof cls);
+                        if (m2 && !strcmp(cls, want)) { match = true; g_dbg_cand_name++; }
+                    }
+                    if (!match) continue;
+                    loose++;
+                    uint64_t obj = a + o, dp = rd64(obj + 8);
+                    if (!first) first = obj;   // 先记下候选，便于人工核对 d_ptr 布局
+                    if (dp && rd64(dp + 8) == obj) { hits++; if (!first) first = obj; }
+                }
+                a += n;
+                if (CH < CH0) CH *= 2;
+            }
+        }
+        addr += size;
+    }
+    free(buf);
+    if (firstOut) *firstOut = first;
+    if (looseOut) *looseOut = loose;
+    if (regionsOut) *regionsOut = regions;
+    return hits;
+}
+
+/* 在可写内存里找 64 位十六进制字符串（微信把 db key 以 hex 串形式存在内存里）。
+ * 只做候选收集，正确性由外部（离线用 wxq 打开库）验证。 */
+#define HEXKEY_MAX 8192
+static char g_hexkeys[HEXKEY_MAX][65];
+static int g_hexn = 0;
+static uint64_t g_hexbytes = 0;
+
+static int hex_dup(const char *k) {
+    for (int i = 0; i < g_hexn; i++) if (!memcmp(g_hexkeys[i], k, 64)) return 1;
+    return 0;
+}
+
+static int scan_hex_keys(int *regionsOut) {
+    g_hexn = 0; g_hexbytes = 0;
+    mach_vm_address_t addr = 0;
+    uint32_t depth = 0;
+    int regions = 0;
+    while (regions < 4000000) {
+        mach_vm_size_t size = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (mach_vm_region_recurse(g_task, &addr, &size, &depth,
+                                   (vm_region_recurse_info_t)&info, &cnt) != KERN_SUCCESS) break;
+        if (info.is_submap) { depth++; continue; }
+        if (size < 256) { addr += size; depth = 0; continue; }
+        regions++;
+        bool cand = (info.protection & VM_PROT_WRITE) && !(info.protection & VM_PROT_EXECUTE)
+                    && size <= (2048ull << 20);
+        if (cand && g_hexn < HEXKEY_MAX) {
+            const size_t CH = 4 << 20;
+            uint8_t *buf = (uint8_t *)malloc(CH);
+            if (buf) {
+                for (mach_vm_address_t a = addr; a < addr + size; a += CH) {
+                    size_t n = (size_t)((addr + size - a) < CH ? (addr + size - a) : CH);
+                    if (!raw_live_read(a, buf, n)) continue;
+                    g_hexbytes += n;
+                    size_t i = 0;
+                    while (i < n && g_hexn < HEXKEY_MAX) {
+                        if (!isxdigit((unsigned char)buf[i])) { i++; continue; }
+                        size_t j = i;
+                        while (j < n && isxdigit((unsigned char)buf[j])) j++;
+                        size_t len = j - i;
+                        if (len == 64) {
+                            char k[65];
+                            memcpy(k, buf + i, 64); k[64] = 0;
+                            for (int t = 0; t < 64; t++) k[t] = (char)tolower((unsigned char)k[t]);
+                            if (!hex_dup(k)) memcpy(g_hexkeys[g_hexn++], k, 65);
+                        }
+                        i = j + 1;
+                    }
+                }
+                free(buf);
+            }
+        }
+        addr += size;
+        depth = 0;
+    }
+    if (regionsOut) *regionsOut = regions;
+    return g_hexn;
+}
+
+/* 按十六进制字节串在可写内存里定位（用于找 SQLCipher 的 salt，进而扒出旁边的 key）。
+ * 命中后把地址与窗口 hex 回传，外部再按 32 字节窗口逐个试。 */
+#define FB_MAX 16
+static uint64_t g_fb_addr[FB_MAX];
+static uint8_t  g_fb_win[FB_MAX][1024];
+static int      g_fb_n = 0;
+
+static int hex2bin(const char *h, uint8_t *out, size_t cap) {
+    size_t n = 0;
+    while (h[0] && h[1] && n < cap) {
+        int hi = isdigit((unsigned char)h[0]) ? h[0] - '0' : tolower((unsigned char)h[0]) - 'a' + 10;
+        int lo = isdigit((unsigned char)h[1]) ? h[1] - '0' : tolower((unsigned char)h[1]) - 'a' + 10;
+        if (hi < 0 || hi > 15 || lo < 0 || lo > 15) break;
+        out[n++] = (uint8_t)((hi << 4) | lo);
+        h += 2;
+    }
+    return (int)n;
+}
+
+static int find_bytes(const uint8_t *pat, int plen, int win) {
+    g_fb_n = 0;
+    if (plen <= 0 || win <= 0 || win > 1024) return 0;
+    mach_vm_address_t addr = 0;
+    uint32_t depth = 0;
+    int regions = 0;
+    while (regions < 4000000 && g_fb_n < FB_MAX) {
+        mach_vm_size_t size = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (mach_vm_region_recurse(g_task, &addr, &size, &depth,
+                                   (vm_region_recurse_info_t)&info, &cnt) != KERN_SUCCESS) break;
+        if (info.is_submap) { depth++; continue; }
+        if (size < 256) { addr += size; depth = 0; continue; }
+        regions++;
+        bool cand = (info.protection & VM_PROT_WRITE) && !(info.protection & VM_PROT_EXECUTE)
+                    && size <= (2048ull << 20);
+        if (cand) {
+            const size_t CH = 4 << 20;
+            uint8_t *buf = (uint8_t *)malloc(CH);
+            if (buf) {
+                for (mach_vm_address_t a = addr; a < addr + size && g_fb_n < FB_MAX; a += CH) {
+                    size_t n = (size_t)((addr + size - a) < CH ? (addr + size - a) : CH);
+                    if (!raw_live_read(a, buf, n)) continue;
+                    for (size_t o = 0; o + (size_t)plen <= n && g_fb_n < FB_MAX; o++) {
+                        if (memcmp(buf + o, pat, (size_t)plen)) continue;
+                        uint64_t hit = a + o;
+                        size_t back = (size_t)win / 2;
+                        mach_vm_address_t w0 = (hit > back) ? hit - back : hit;
+                        if (raw_live_read(w0, g_fb_win[g_fb_n], (size_t)win)) {
+                            g_fb_addr[g_fb_n++] = hit;
+                        }
+                        o += (size_t)plen - 1;
+                    }
+                }
+                free(buf);
+            }
+        }
+        addr += size;
+        depth = 0;
+    }
+    return g_fb_n;
+}
+
+/* 可写区域的 user_tag 直方图：用来判断该扫哪类内存（malloc / stack / image buffer） */
+static void region_tags(char *out, int outn) {
+    mach_vm_address_t addr = 0;
+    uint32_t depth = 0;
+    int regions = 0;
+    struct { int tag; int cnt; uint64_t bytes; } h[64];
+    int nh = 0;
+    while (regions < 4000000) {
+        mach_vm_size_t size = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (mach_vm_region_recurse(g_task, &addr, &size, &depth,
+                                   (vm_region_recurse_info_t)&info, &cnt) != KERN_SUCCESS) break;
+        if (info.is_submap) { depth++; continue; }
+        regions++;
+        bool wr = (info.protection & VM_PROT_WRITE) && !(info.protection & VM_PROT_EXECUTE);
+        if (wr) {
+            int i = 0;
+            for (; i < nh; i++) if (h[i].tag == (int)info.user_tag) break;
+            if (i == nh && nh < 64) { h[nh].tag = (int)info.user_tag; h[nh].cnt = 0; h[nh].bytes = 0; nh++; }
+            if (i < nh) { h[i].cnt++; h[i].bytes += size; }
+        }
+        addr += size;
+        depth = 0;
+    }
+    size_t used = (size_t)snprintf(out, (size_t)outn, "{\"regions\":%d,\"tags\":[", regions);
+    for (int i = 0; i < nh && used < (size_t)outn - 64; i++)
+        used += (size_t)snprintf(out + used, (size_t)outn - used, "%s{\"tag\":%d,\"n\":%d,\"mb\":%llu}",
+                                 i ? "," : "", h[i].tag, h[i].cnt, (unsigned long long)(h[i].bytes >> 20));
+    snprintf(out + used, (size_t)outn - used, "]}");
+}
+
+static int scan_instances(uint64_t vtable, uint64_t *firstOut, int *looseOut, int *regionsOut) {
+    mach_vm_address_t addr = 0;
+    int regions = 0, hits = 0, loose = 0;
+    uint64_t first = 0;
+    uint32_t depth = 0;
+    while (regions < 20000) {
+        mach_vm_size_t size = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (mach_vm_region_recurse(g_task, &addr, &size, &depth,
+                                   (vm_region_recurse_info_t)&info, &cnt) != KERN_SUCCESS) break;
+        // 关键：malloc 的堆是 submap，depth==0 拿到的保护位常是 0，
+        // 必须继续下钻，否则整片堆都被跳过（之前 count 恒为 0 就是这个原因）。
+        if (info.is_submap) { depth++; continue; }
+        regions++;
+        bool cand = (info.protection & VM_PROT_WRITE) && !(info.protection & VM_PROT_EXECUTE)
+                    && size >= 8 && size <= (1024ull << 20);
+        if (cand) {
+            const size_t CH = 1 << 20;
+            uint8_t *buf = (uint8_t *)malloc(CH);
+            if (buf) {
+                for (mach_vm_address_t a = addr; a < addr + size; a += CH) {
+                    size_t n = (size_t)((addr + size - a) < CH ? (addr + size - a) : CH);
+                    if (!raw_live_read(a, buf, n)) continue;
+                    for (size_t o = 0; o + 8 <= n; o += 8) {
+                        if (*(uint64_t *)(buf + o) != vtable) continue;
+                        loose++;
+                        uint64_t obj = a + o, dp = rd64(obj + 8);
+                        if (dp && rd64(dp + 8) == obj) { hits++; if (!first) first = obj; }
+                        else if (!first) first = obj;
+                    }
+                }
+                free(buf);
+            }
+        }
+        addr += size;
+        depth = 0;
+    }
+    if (firstOut) *firstOut = first;
+    if (looseOut) *looseOut = loose;
+    if (regionsOut) *regionsOut = regions;
+    return hits;
+}
+
+static int qt_children(uint64_t obj, uint64_t *out, int max);
+
+static uint64_t find_child(uint64_t root, const char *want, int depth, char *outName, int outSz) {
+    if (depth < 0 || !root) return 0;
+    uint64_t kids[512];
+    int k = qt_children(root, kids, 512);
+    for (int i = 0; i < k; i++) {
+        uint64_t child = kids[i];
+        char nm[128];
+        if (!obj_class(child, nm, sizeof nm, NULL)) continue;
+        if (want && strstr(nm, want)) {
+            if (outName) snprintf(outName, outSz, "%s", nm);
+            return child;
+        }
+        if (want && depth > 0) {
+            uint64_t deep = find_child(child, want, depth - 1, outName, outSz);
+            if (deep) return deep;
+        }
+    }
+    return 0;
+}
+
+// Qt 5.15.14 QString = 8 字节指针 { QArrayData *d; }
+// QArrayData 布局：ref(0, int32) size(4, int32) alloc(8, uint32) offset(16, int64) → data = blk + offset。
+// ref 设 -1（static），Qt 5 的 deref() 会跳过释放。
+static void *make_qstring(const char *utf8, int *nchars) {
+    NSString *s = [NSString stringWithUTF8String:utf8 ?: ""];
+    NSUInteger len = s.length;
+    if (len > 16380) len = 16380;
+    uint8_t *blk = (uint8_t *)calloc(1, 24 + (len + 1) * 2);
+    if (!blk) { *nchars = 0; return NULL; }
+    *(int32_t *)(blk + 0) = -1;               // RefCount = static
+    *(int32_t *)(blk + 4) = (int32_t)len;     // size
+    *(uint32_t *)(blk + 8) = (uint32_t)len;   // alloc:31 | capacityReserved:1
+    *(int64_t *)(blk + 16) = 24;              // offset → data
+    if (len > 0) {
+        [s getCharacters:(unichar *)(blk + 24) range:NSMakeRange(0, len)];
+    }
+    *nchars = (int)len;
+    return blk;
+}
+
+typedef int (*qt_metacall_fn)(void *self, int call, int id, void **args);
+
+static int g_view_kind;   // 0 未定 1 slot 2 key
+static uint64_t g_view, g_input;
+static char g_input_class[128];
+static char g_last_err[256];
+static char g_cls_out[128];
+
+struct SendChainInfo {
+    uint64_t metaobj;
+    uint64_t vtable;
+    uint64_t qt_metacall;
+    uint64_t qt_static_metacall;
+    uint64_t send_case;
+    uint64_t send_impl;
+    uint64_t send_builder;
+    int send_id;
+    int mo_idx;
+    bool ok;
+};
+
+// 从 qt_static_metacall 跳转表解出指定 method id 的 case 与尾调用实现地址
+static void decode_smc_case(uint64_t smc, int method_id, uint64_t *case_out, uint64_t *impl_out) {
+    *case_out = 0; *impl_out = 0;
+    if (!smc || !in_text(smc) || method_id < 0 || method_id > 128) return;
+    uint64_t tbl = 0, base = 0;
+    uint64_t pages[32] = {0};
+    for (int k = 0; k < 48; k++) {
+        uint64_t va = smc + (uint64_t)k * 4;
+        uint32_t ins = rd32(va);
+        if ((ins & 0x9F000000) == 0x90000000) {
+            int64_t immlo = (ins >> 29) & 3, immhi = (ins >> 5) & 0x7FFFF;
+            int64_t imm = (immhi << 2) | immlo;
+            if (imm & (1 << 20)) imm -= (1 << 21);
+            pages[ins & 31] = (va & ~0xFFFULL) + ((uint64_t)imm << 12);
+        } else if ((ins & 0x7F800000) == 0x11000000) {
+            int rn = (ins >> 5) & 31;
+            uint64_t imm12 = (ins >> 10) & 0xFFF;
+            if (ins & (1u << 22)) imm12 <<= 12;
+            if (pages[rn]) tbl = pages[rn] + imm12;
+        } else if ((ins & 0x9F000000) == 0x10000000) { // ADR
+            int64_t immlo = (ins >> 29) & 3, immhi = (ins >> 5) & 0x7FFFF;
+            int64_t imm = (immhi << 2) | immlo;
+            if (imm & (1 << 20)) imm -= (1 << 21);
+            base = va + (uint64_t)imm;
+        } else if ((ins & 0xFFFFFC1F) == 0xD61F0000 && tbl && base) { // BR
+            uint8_t b = 0;
+            if (!rd(tbl + (uint64_t)method_id, &b, 1)) break;
+            uint64_t ca = base + (uint64_t)b * 4;
+            if (!in_text(ca)) break;
+            *case_out = ca;
+            for (int j = 0; j < 12; j++) {
+                uint64_t cva = ca + (uint64_t)j * 4;
+                uint32_t cins = rd32(cva);
+                if ((cins & 0xFC000000) == 0x14000000) { // B
+                    int32_t imm = (int32_t)(cins & 0x3FFFFFF);
+                    if (imm & (1 << 25)) imm -= (1 << 26);
+                    uint64_t tgt = cva + (int64_t)imm * 4;
+                    if (in_text(tgt)) { *impl_out = tgt; break; }
+                }
+            }
+            break;
+        }
+    }
+}
+
+static SendChainInfo resolve_send_chain(void) {
+    SendChainInfo info = {};
+    QtClass c = find_class("mmui::ChatInputView");
+    if (!c.ok) return info;
+    info.metaobj = c.metaobj;
+    info.vtable = c.vtable;
+    info.qt_metacall = c.qt_metacall;
+    info.mo_idx = c.mo_idx;
+    info.qt_static_metacall = rd64(c.metaobj + 24);
+    info.send_id = find_method(c.metaobj, "Send");
+    if (info.qt_static_metacall && info.send_id >= 0) {
+        decode_smc_case(info.qt_static_metacall, info.send_id, &info.send_case, &info.send_impl);
+    }
+    // 从 Send_impl 末尾的几条 BL 里找发消息构建器（紧邻两个 0x74c4f4 清理调用之前）
+    if (info.send_impl && in_text(info.send_impl)) {
+        uint64_t bls[32] = {0};
+        int nb = 0;
+        for (int k = 0; k < 140; k++) {
+            uint64_t va = info.send_impl + (uint64_t)k * 4;
+            uint32_t ins = rd32(va);
+            if (ins == 0xD65F03C0 && k > 8) break;
+            if ((ins & 0xFC000000) == 0x94000000 && nb < 32) {
+                int32_t imm = (int32_t)(ins & 0x3FFFFFF);
+                if (imm & (1 << 25)) imm -= (1 << 26);
+                bls[nb++] = va + (int64_t)imm * 4;
+            }
+        }
+        if (nb >= 3 && bls[nb - 1] == bls[nb - 2]) {
+            info.send_builder = bls[nb - 3];
+        } else if (nb >= 1) {
+            info.send_builder = bls[nb - 1];
+        }
+    }
+    info.ok = true;
+    return info;
+}
+
+static bool locate(bool force) {
+    if (!force && g_view && g_input) return true;
+    uint64_t v = 0;
+    if (g_hook_view && rd64(rd64(g_hook_view + 8) + 8) == g_hook_view) {
+        v = g_hook_view;
+    } else {
+        QtClass c = find_class("mmui::ChatInputView");
+        if (!c.ok) { snprintf(g_last_err, sizeof g_last_err, "metaobject/vtable not found"); return false; }
+        v = find_instance(c.vtable, "mmui::ChatInputView");
+    }
+    if (!v) { snprintf(g_last_err, sizeof g_last_err, "instance not found"); return false; }
+    g_view = v;
+    g_input_class[0] = 0;
+    uint64_t inp = find_child(v, "QTextEdit", 4, g_input_class, sizeof g_input_class);
+    if (!inp) inp = find_child(v, "QLineEdit", 4, g_input_class, sizeof g_input_class);
+    if (!inp) inp = find_child(v, "ChatInputField", 4, g_input_class, sizeof g_input_class);
+    g_input = inp;
+    if (!inp) snprintf(g_last_err, sizeof g_last_err, "input widget not found");
+    return inp != 0;
+}
+
+static bool set_text(uint64_t widget, const char *text) {
+    char nm[128]; QtClass c = {};
+    if (!obj_class(widget, nm, sizeof nm, &c) || !c.ok) return false;
+    int id = find_method(c.metaobj, "setPlainText");
+    if (id < 0) id = find_method(c.metaobj, "setText");
+    if (id < 0) id = find_method(c.metaobj, "insertPlainText");
+    if (id < 0) return false;
+    int n = 0;
+    void *blk = make_qstring(text, &n);
+    if (!blk) return false;
+    void *args[2] = { NULL, &blk };
+    // setPlainText 位于基类 QTextEdit，需走虚表 qt_metacall（逐层扣减方法数）
+    ((qt_metacall_fn)c.qt_metacall)((void *)widget, 0, id, args);
+    return true;
+}
+
+static bool trigger_send(uint64_t view, int action) {
+    char nm[128]; QtClass c = {};
+    if (!obj_class(view, nm, sizeof nm, &c) || !c.ok) return false;
+    int id = find_method(c.metaobj, "Send");
+    if (id < 0) return false;
+    // Send 在派生类 mmui::ChatInputView 自身的方法表内，直接走 qt_static_metacall 按本类下标分发
+    uint64_t smc = rd64(c.metaobj + 24);
+    qt_metacall_fn fn = (qt_metacall_fn)(smc ? smc : c.qt_metacall);
+    if (!fn) return false;
+    int32_t a = action;
+    void *args[2] = {NULL, &a};
+    fn((void *)view, 0, id, args);
+    return true;
+}
+
+// ═══════════════════════════ 运行时影子虚表 Hook（抓包） ═══════════════════════════
+struct CapRow {
+    time_t ts;
+    int call;
+    int id;
+    uint64_t self;
+    uint64_t state200;
+    int32_t arg0;
+    char cls[64];
+    char method[64];
+};
+static CapRow g_cap[32];
+static int g_capn = 0;
+static pthread_mutex_t g_cap_mu = PTHREAD_MUTEX_INITIALIZER;
+static qt_metacall_fn g_orig_metacall = NULL;
+static uint64_t g_hook_mo = 0;
+
+static void method_name_by_id(uint64_t mo, int want_id, char *out, int n) {
+    out[0] = 0;
+    int base = 0;
+    for (int g = 0; g < 16 && mo; g++) {
+        uint64_t data = rd64(mo + 16), sdata = rd64(mo + 8);
+        if (data && in_img(data) && sdata && in_img(sdata)) {
+            int count = (int)rd32(data + 16);
+            uint32_t mdoff = rd32(data + 20) * 4;
+            if (count > 0 && count < 8192) {
+                if (want_id >= base && want_id < base + count) {
+                    const char *nm = meta_string(sdata, rd32(data + mdoff + (uint64_t)(want_id - base) * 20));
+                    if (nm) { snprintf(out, (size_t)n, "%s", nm); free((void *)nm); }
+                    return;
+                }
+                base += count;
+            }
+        }
+        mo = rd64(mo);
+    }
+}
+
+static int hooked_qt_metacall(void *self, int call, int id, void **args) {
+    if (call == 0) {
+        CapRow r = {};
+        r.ts = time(NULL);
+        r.call = call;
+        r.id = id;
+        r.self = (uint64_t)self;
+        r.state200 = rd64((uint64_t)self + 0x200);
+        r.arg0 = (args && args[1]) ? *(int32_t *)args[1] : 0;
+        snprintf(r.cls, sizeof r.cls, "mmui::ChatInputView");
+        if (g_hook_mo) method_name_by_id(g_hook_mo, id, r.method, sizeof r.method);
+        pthread_mutex_lock(&g_cap_mu);
+        g_cap[g_capn % 32] = r;
+        g_capn++;
+        pthread_mutex_unlock(&g_cap_mu);
+    }
+    return g_orig_metacall ? g_orig_metacall(self, call, id, args) : -1;
+}
+
+static bool install_view_hook(uint64_t view, char *err, int errn) {
+    if (!view) { snprintf(err, (size_t)errn, "no view"); return false; }
+    if (g_hook_view == view && g_shadow_vt_buf && rd64(view) == (uint64_t)(g_shadow_vt_buf + 2)) {
+        return true;
+    }
+    char nm[128]; QtClass c = {};
+    if (!obj_class(view, nm, sizeof nm, &c) || !c.ok) {
+        snprintf(err, (size_t)errn, "obj_class failed");
+        return false;
+    }
+    uint64_t vt = rd64(view);
+    if (!vt || !in_rodata(vt)) {
+        snprintf(err, (size_t)errn, "vptr not in rodata");
+        return false;
+    }
+    uint64_t *buf = (uint64_t *)calloc(64, sizeof(uint64_t));
+    if (!buf) { snprintf(err, (size_t)errn, "oom"); return false; }
+    if (!rd(vt - 16, buf, 64 * sizeof(uint64_t))) {
+        free(buf);
+        snprintf(err, (size_t)errn, "read vtable failed");
+        return false;
+    }
+    int mc_idx = c.mo_idx + 2;
+    g_orig_metacall = (qt_metacall_fn)buf[2 + mc_idx];
+    g_orig_vt = vt;
+    g_hook_mo = c.metaobj;
+    buf[2 + mc_idx] = (uint64_t)hooked_qt_metacall;
+    g_shadow_vt_buf = buf;
+    g_hook_view = view;
+    *(uint64_t *)view = (uint64_t)(buf + 2);
+    return true;
+}
+
+// ═══════════════════════════ AppKit 兜底 ═══════════════════════════
+static NSWindow *main_win(void) {
+    // 优先 QNSWindow（Qt 的窗口），避免选到 TUINSWindow / NSStatusBarWindow
+    NSWindow *best = nil;
+    double bestA = 0;
+    for (NSWindow *w in [NSApp windows]) {
+        const char *cn = object_getClassName((id)w);
+        if (!cn || !strncmp(cn, "NSStatusBar", 11)) continue;
+        NSRect f = w.frame;
+        double a = f.size.width * f.size.height;
+        double bonus = (cn && !strncmp(cn, "QNS", 3)) ? 1e9 : 0;   // Qt 窗口直接胜出
+        if (f.size.width > 200 && a + bonus > bestA) { best = w; bestA = a + bonus; }
+    }
+    return best ?: [NSApp keyWindow];
+}
+
+static void post_key(CGKeyCode code, NSEventModifierFlags flags, NSString *chars) {
+    NSWindow *w = [NSApp keyWindow] ?: main_win();
+    NSInteger win = w ? w.windowNumber : 0;
+    NSEvent *(^mk)(NSEventType) = ^NSEvent *(NSEventType t) {
+        return [NSEvent keyEventWithType:t location:NSZeroPoint modifierFlags:flags
+                               timestamp:NSProcessInfo.processInfo.systemUptime
+                            windowNumber:win context:nil characters:chars
+           charactersIgnoringModifiers:chars isARepeat:NO keyCode:code];
+    };
+    [NSApp postEvent:mk(NSEventTypeKeyDown) atStart:NO];
+    [NSApp postEvent:mk(NSEventTypeKeyUp) atStart:NO];
+}
+
+static void bring_up(void) {
+    if (!NSApp.isActive) {
+        if (@available(macOS 10.15, *)) {
+            NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+            cfg.activates = YES;
+            [[NSWorkspace sharedWorkspace] openApplicationAtURL:NSBundle.mainBundle.bundleURL
+                                                  configuration:cfg
+                                              completionHandler:nil];
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            [NSRunningApplication.currentApplication
+                activateWithOptions:NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+        }
+    }
+    NSWindow *w = main_win();
+    if (w) [w makeKeyAndOrderFront:nil];
+}
+
+static NSString *keyboard_send(NSString *to, NSString *body) {
+    bring_up();
+    usleep(400 * 1000);
+    NSPasteboard *pb = NSPasteboard.generalPasteboard;
+    if (to.length) {
+        [pb clearContents]; [pb setString:to forType:NSPasteboardTypeString];
+        usleep(150 * 1000);
+        post_key(0x03, NSEventModifierFlagCommand, @"f");
+        usleep(600 * 1000);
+        post_key(0x09, NSEventModifierFlagCommand, @"v");
+        usleep(900 * 1000);
+        post_key(0x24, 0, @"\r");
+        usleep(1100 * 1000);
+    }
+    [pb clearContents]; [pb setString:body forType:NSPasteboardTypeString];
+    usleep(150 * 1000);
+    post_key(0x09, NSEventModifierFlagCommand, @"v");
+    usleep(400 * 1000);
+    post_key(0x24, 0, @"\r");
+    usleep(400 * 1000);
+    return [NSString stringWithFormat:@"ok chars=%lu via=key active=%d",
+            (unsigned long)body.length, (int)NSApp.isActive];
+}
+
+// ═══════════════════════════ 迷你 JSON ═══════════════════════════
+static const char *json_find(const char *js, const char *key) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *p = strstr(js, pat);
+    if (!p) return NULL;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != ':') return NULL;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    return p;
+}
+
+static bool jstr(const char *js, const char *key, char *out, int n) {
+    const char *p = json_find(js, key);
+    if (!p) return false;
+    if (*p != '"') return false;
+    p++;
+    int i = 0;
+    while (*p && *p != '"' && i < n - 1) {
+        if (*p == '\\' && p[1]) {
+            p++;
+            switch (*p) {
+                case 'n': out[i++] = '\n'; break;
+                case 't': out[i++] = '\t'; break;
+                case 'r': out[i++] = '\r'; break;
+                case 'b': out[i++] = '\b'; break;
+                case 'f': out[i++] = '\f'; break;
+                case 'u': {
+                    unsigned cp = 0;
+                    if (sscanf(p + 1, "%4x", &cp) == 1) {
+                        if (cp < 0x80) out[i++] = (char)cp;
+                        else if (cp < 0x800) { out[i++] = (char)(0xC0 | (cp >> 6)); out[i++] = (char)(0x80 | (cp & 0x3F)); }
+                        else { out[i++] = (char)(0xE0 | (cp >> 12)); out[i++] = (char)(0x80 | ((cp >> 6) & 0x3F)); out[i++] = (char)(0x80 | (cp & 0x3F)); }
+                        p += 4;
+                    }
+                    break;
+                }
+                default: out[i++] = *p;
+            }
+            p++;
+        } else out[i++] = *p++;
+    }
+    out[i] = 0;
+    return true;
+}
+
+static bool jint(const char *js, const char *key, int *out) {
+    const char *p = json_find(js, key);
+    if (!p) return false;
+    if (*p == '"') { *out = atoi(p + 1); return true; }
+    *out = atoi(p);
+    return true;
+}
+
+static void jesc(const char *s, char *out, int n) {
+    int i = 0;
+    for (; *s && i < n - 8; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') { out[i++] = '\\'; out[i++] = (char)c; }
+        else if (c == '\n') { out[i++] = '\\'; out[i++] = 'n'; }
+        else if (c == '\r') { out[i++] = '\\'; out[i++] = 'r'; }
+        else if (c == '\t') { out[i++] = '\\'; out[i++] = 't'; }
+        else if (c < 0x20) { i += snprintf(out + i, n - i, "\\u%04x", c); }
+        else out[i++] = (char)c;
+    }
+    out[i] = 0;
+}
+
+// ═══════════════════════════ 日志环形缓冲 ═══════════════════════════
+struct LogRow { time_t ts; char op[16]; int ok, code, ms; };
+static LogRow g_log[32];
+static int g_logn;
+
+static void logrow(const char *op, int ok, int code, int ms) {
+    LogRow &r = g_log[g_logn % 32];
+    r.ts = time(NULL); snprintf(r.op, sizeof r.op, "%s", op);
+    r.ok = ok; r.code = code; r.ms = ms;
+    g_logn++;
+}
+
+// ═══════════════════════════ 主线程投递 ═══════════════════════════
+static bool on_main(void (^blk)(void)) {
+    __block bool done = false;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool { blk(); }
+        done = true;
+        dispatch_semaphore_signal(sem);
+    });
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15ull * NSEC_PER_SEC)) != 0)
+        return false;
+    return done;
+}
+
+// ═══════════════════════════ 操作分发 ═══════════════════════════
+static int op_status(char *data, int n) {
+    __block int ready = 0;
+    SendChainInfo sc = resolve_send_chain();
+    on_main(^{
+        ready = locate(false) ? 1 : 0;
+        snprintf(g_cls_out, sizeof g_cls_out, "%s", g_input_class);
+    });
+    return snprintf(data, n,
+        "{\"metaobject\":%llu,\"vtable\":%llu,\"qt_static_metacall\":%llu,"
+        "\"send_impl\":%llu,\"send_builder\":%llu,\"send_id\":%d,"
+        "\"view\":%llu,\"input\":%llu,\"hooked\":%s,"
+        "\"object_ready\":%s,\"input_class\":\"%s\",\"active\":%s,\"windows\":%lu,"
+        "\"err\":\"%s\"}",
+        (unsigned long long)sc.metaobj, (unsigned long long)sc.vtable,
+        (unsigned long long)sc.qt_static_metacall,
+        (unsigned long long)sc.send_impl, (unsigned long long)sc.send_builder, sc.send_id,
+        (unsigned long long)g_view, (unsigned long long)g_input,
+        g_hook_view ? "true" : "false",
+        ready ? "true" : "false", g_cls_out,
+        NSApp.isActive ? "true" : "false", (unsigned long)NSApp.windows.count,
+        g_last_err);
+}
+
+struct StrBox { char s[256]; };
+
+static int op_resolve(char *data, int n) {
+    SendChainInfo sc = resolve_send_chain();
+    __block int ready = 0;
+    __block uint64_t state200 = 0;
+    __block StrBox state_cls = {};
+    on_main(^{
+        ready = locate(false) ? 1 : 0;
+        snprintf(g_cls_out, sizeof g_cls_out, "%s", g_input_class);
+        if (g_view) {
+            state200 = rd64(g_view + 0x200);
+            if (state200) {
+                uint64_t svt = rd64(state200);
+                if (svt && in_rodata(svt)) vt_lookup(svt, state_cls.s, sizeof state_cls.s);
+            }
+        }
+    });
+    return snprintf(data, n,
+        "{\"ok\":%s,\"slide\":\"0x%llx\",\"build\":\"%s\","
+        "\"metaobject\":\"0x%llx\",\"vtable\":\"0x%llx\",\"qt_metacall\":\"0x%llx\","
+        "\"qt_static_metacall\":\"0x%llx\",\"send_id\":%d,"
+        "\"send_case\":\"0x%llx\",\"send_impl\":\"0x%llx\",\"send_builder\":\"0x%llx\","
+        "\"object_ready\":%s,\"view\":\"0x%llx\",\"input\":\"0x%llx\","
+        "\"input_class\":\"%s\",\"state_200\":\"0x%llx\",\"state_cls\":\"%s\"}",
+        sc.ok ? "true" : "false", (unsigned long long)g_slide, g_build,
+        (unsigned long long)sc.metaobj, (unsigned long long)sc.vtable,
+        (unsigned long long)sc.qt_metacall, (unsigned long long)sc.qt_static_metacall,
+        sc.send_id, (unsigned long long)sc.send_case,
+        (unsigned long long)sc.send_impl, (unsigned long long)sc.send_builder,
+        ready ? "true" : "false", (unsigned long long)g_view, (unsigned long long)g_input,
+        g_cls_out, (unsigned long long)state200, state_cls.s);
+}
+
+static int op_hook(char *data, int n, int *code) {
+    __block bool hok = false;
+    __block StrBox err = {};
+    on_main(^{
+        if (locate(true)) {
+            hok = install_view_hook(g_view, err.s, sizeof err.s);
+        } else {
+            snprintf(err.s, sizeof err.s, "%s", g_last_err);
+        }
+    });
+    *code = hok ? 0 : 2;
+    return snprintf(data, n, "{\"hooked\":%s,\"view\":\"0x%llx\",\"orig_vt\":\"0x%llx\",\"err\":\"%s\"}",
+                    hok ? "true" : "false", (unsigned long long)g_hook_view,
+                    (unsigned long long)g_orig_vt, err.s);
+}
+
+static int op_capture(char *data, int n) {
+    pthread_mutex_lock(&g_cap_mu);
+    int cnt = g_capn < 32 ? g_capn : 32;
+    int k = snprintf(data, (size_t)n, "{\"hooked\":%s,\"total\":%d,\"events\":[",
+                     g_hook_view ? "true" : "false", g_capn);
+    for (int i = 0; i < cnt && k < n - 240; i++) {
+        CapRow &r = g_cap[(g_capn - cnt + i) % 32];
+        k += snprintf(data + k, (size_t)(n - k),
+                      "%s{\"t\":%ld,\"call\":%d,\"id\":%d,\"method\":\"%s\","
+                      "\"self\":\"0x%llx\",\"state200\":\"0x%llx\",\"arg0\":%d}",
+                      i ? "," : "", (long)r.ts, r.call, r.id, r.method,
+                      (unsigned long long)r.self, (unsigned long long)r.state200, r.arg0);
+    }
+    pthread_mutex_unlock(&g_cap_mu);
+    k += snprintf(data + k, (size_t)(n - k), "]}");
+    return k;
+}
+
+static void pump_ms(int ms) {
+    [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                             beforeDate:[NSDate dateWithTimeIntervalSinceNow:(double)ms / 1000.0]];
+}
+
+static void open_chat_by_search(NSString *to) {
+    bring_up();
+    pump_ms(300);
+    NSPasteboard *pb = NSPasteboard.generalPasteboard;
+    [pb clearContents]; [pb setString:to forType:NSPasteboardTypeString];
+    pump_ms(120);
+    post_key(0x03, NSEventModifierFlagCommand, @"f");
+    pump_ms(500);
+    post_key(0x09, NSEventModifierFlagCommand, @"v");
+    pump_ms(700);
+    post_key(0x24, 0, @"\r");
+    pump_ms(700);
+}
+
+static int op_send(const char *js, char *data, int n, int *code) {
+    char text[32768] = {0}, chat[512] = {0};
+    int action = 0, dry = 0, sw = 0;
+    if (!jstr(js, "text", text, sizeof text) || !text[0]) { *code = 1; return snprintf(data, n, "{\"error\":\"empty text\"}"); }
+    jstr(js, "chat", chat, sizeof chat);
+    jint(js, "action", &action);
+    if (jint(js, "dry", &dry) && dry) { }
+    const char *dryp = json_find(js, "dry");
+    if (dryp && !strncmp(dryp, "true", 4)) dry = 1;
+    const char *swp = json_find(js, "switch_chat");
+    if (swp && (!strncmp(swp, "true", 4) || *swp == '1')) sw = 1;
+
+    NSString *body = [NSString stringWithUTF8String:text];
+    NSString *to = chat[0] ? [NSString stringWithUTF8String:chat] : nil;
+
+    if (dry) {
+        SendChainInfo sc = resolve_send_chain();
+        __block int ok = 0;
+        on_main(^{ ok = locate(true) ? 1 : 0; snprintf(g_cls_out, sizeof g_cls_out, "%s", g_input_class); });
+        *code = ok ? 0 : 2;
+        return snprintf(data, n,
+            "{\"via\":\"dry\",\"located\":%s,\"view\":\"0x%llx\",\"input\":\"0x%llx\","
+            "\"input_class\":\"%s\",\"send_impl\":\"0x%llx\",\"send_id\":%d}",
+            ok ? "true" : "false", (unsigned long long)g_view, (unsigned long long)g_input,
+            g_cls_out, (unsigned long long)sc.send_impl, sc.send_id);
+    }
+
+    // 路线 A：进程内槽调用（支持 switch_chat 先用搜索切会话再走 Qt 槽，避免盲发到当前错误窗口）
+    __block int ok = 0, filled = 0, cleared = 0;
+    __block int32_t act = action;
+    __block uint64_t inp = 0, view = 0;
+    __block bool located = false;
+    on_main(^{
+        if (sw && to.length) open_chat_by_search(to);
+        located = locate(sw != 0);
+        if (located) {
+            inp = g_input; view = g_view;
+            snprintf(g_cls_out, sizeof g_cls_out, "%s", g_input_class);
+            filled = set_text(inp, body.UTF8String) ? 1 : 0;
+            if (filled) { usleep(120 * 1000); ok = trigger_send(view, act) ? 1 : 0; }
+            if (ok) { usleep(250 * 1000); cleared = -1; }  // -1 = 未校验，交给 Python 侧对 DB
+        }
+    });
+
+    if (ok) {
+        *code = 0;
+        return snprintf(data, n,
+            "{\"via\":\"slot\",\"chars\":%d,\"input_class\":\"%s\",\"view\":\"0x%llx\",\"cleared\":%s}",
+            (int)body.length, g_cls_out, (unsigned long long)view, cleared ? "true" : "false");
+    }
+
+    // 路线 B：键盘（需要 chat）
+    if (!to) {
+        *code = located ? 4 : 2;
+        return snprintf(data, n, "{\"via\":\"slot\",\"error\":\"%s\"}", g_last_err);
+    }
+    __block NSString *res = nil;
+    on_main(^{ res = keyboard_send(to, body); });
+    *code = 0;
+    char esc[512] = {0};
+    jesc(res.UTF8String ?: "", esc, sizeof esc);
+    return snprintf(data, n, "{\"via\":\"key\",\"detail\":\"%s\"}", esc);
+}
+
+static int op_key(const char *js, char *data, int n, int *code) {
+    int kc = 0x24, flags = 0;
+    jint(js, "code", &kc); jint(js, "flags", &flags);
+    NSString *ch = (kc == 0x03) ? @"f" : (kc == 0x09 ? @"v" : @"\r");
+    on_main(^{ bring_up(); post_key((CGKeyCode)kc, (NSEventModifierFlags)flags, ch); });
+    *code = 0;
+    return snprintf(data, n, "{\"posted\":%d}", kc);
+}
+
+static int op_tree(char *data, int n) {
+    __block int wrote = 0;
+    on_main(^{
+        locate(false);
+        if (!g_view) return;
+        char nm[128] = {0};
+        obj_class(g_view, nm, sizeof nm, NULL);
+        wrote = snprintf(data, n, "{\"view\":\"%s\",\"input\":\"%s\"}", nm, g_input_class);
+    });
+    return wrote ? wrote : snprintf(data, n, "{\"view\":null}");
+}
+
+static int op_log(char *data, int n) {
+    int k = snprintf(data, n, "{\"rows\":[");
+    int cnt = g_logn < 32 ? g_logn : 32;
+    for (int i = 0; i < cnt && k < n - 80; i++) {
+        LogRow &r = g_log[(g_logn - cnt + i) % 32];
+        k += snprintf(data + k, n - k, "%s{\"t\":%ld,\"op\":\"%s\",\"ok\":%d,\"code\":%d,\"ms\":%d}",
+                      i ? "," : "", (long)r.ts, r.op, r.ok, r.code, r.ms);
+    }
+    k += snprintf(data + k, n - k, "]}");
+    return k;
+}
+
+static uint64_t jaddr(const char *line, const char *key, uint64_t def) {
+    char pat[64]; snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *p = strstr(line, pat);
+    if (!p) return def;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return def;
+    p++;
+    while (*p == ' ' || *p == '"') p++;
+    if (*p == '0' && (p[1] == 'x' || p[1] == 'X')) return strtoull(p, NULL, 16);
+    return (uint64_t)strtod(p, NULL);
+}
+
+static bool jnum(const char *js, const char *key, double *out) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *p = strstr(js, pat);
+    if (!p) return false;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return false;
+    char *end = NULL;
+    double v = strtod(p + 1, &end);
+    if (end == p + 1) return false;
+    *out = v;
+    return true;
+}
+
+
+// ═══════════════════════════ Qt 对象图（从 AppKit 借道） ═══════════════════════════
+// QObject: vptr(0) d_ptr(8)；QObjectPrivate: vptr(0) q_ptr(8) parent(16) children(24)
+// 微信实测 QObjectList::Data: int32 ref(0) alloc(4) begin(8) end(12) array(16)
+static int qt_children(uint64_t obj, uint64_t *out, int max) {
+    uint64_t dp = rd64(obj + 8);
+    if (!dp || rd64(dp + 8) != obj) return -1;          // d_ptr->q_ptr 必须回指
+    uint64_t d = rd64(dp + 24);
+    if (!d) return 0;
+    uint32_t alloc32 = rd32(d + 4);
+    int32_t beg32 = (int32_t)rd32(d + 8), end32 = (int32_t)rd32(d + 12);
+    if (alloc32 > 0 && alloc32 <= 4096 && beg32 >= 0 && end32 >= beg32 && (uint32_t)end32 <= alloc32) {
+        int n = 0;
+        for (int32_t i = beg32; i < end32 && n < max; i++) {
+            uint64_t p = rd64(d + 16 + (uint64_t)i * 8);
+            if (p) out[n++] = p;
+        }
+        return n;
+    }
+    static const int cand[2][3] = {{16, 24, 32}, {24, 32, 40}};
+    for (int k = 0; k < 2; k++) {
+        int64_t begin = (int64_t)rd64(d + cand[k][0]), end = (int64_t)rd64(d + cand[k][1]);
+        if (begin < 0 || end < begin || end - begin > max) continue;
+        int n = 0;
+        for (int64_t i = begin; i < end && n < max; i++) {
+            uint64_t p = rd64(d + (uint64_t)cand[k][2] + (uint64_t)i * 8);
+            if (p) out[n++] = p;
+        }
+        if (n > 0) return n;
+    }
+    return 0;
+}
+
+static int qt_dump(uint64_t obj, int depth, int maxdepth, char *out, int n, int *used) {
+    char cls[128];
+    const char *nm = obj_class(obj, cls, sizeof cls, NULL);
+    int lines = 0;
+    if (*used + 200 < n)
+        *used += snprintf(out + *used, (size_t)(n - *used), "%*s%s @0x%llx\n",
+                          depth * 2, "", nm ? cls : "?", (unsigned long long)obj);
+    lines++;
+    if (depth >= maxdepth) return lines;
+    uint64_t kids[512];
+    int k = qt_children(obj, kids, 512);
+    if (k <= 0) return lines;
+    for (int i = 0; i < k && lines < 2000; i++) lines += qt_dump(kids[i], depth + 1, maxdepth, out, n, used);
+    return lines;
+}
+
+static bool looks_qobject(uint64_t v);   // 实现在 collect_qobjects 之前
+
+static int qt_roots(uint64_t *out, int max) {
+    int n = 0;
+    for (NSWindow *w in [NSApp windows]) {
+        id objs[2] = { w, w.contentView };
+        for (int oi = 0; oi < 2; oi++) {
+            id o = objs[oi];
+            if (!o) continue;
+            for (Class c = object_getClass(o); c; c = class_getSuperclass(c)) {
+                unsigned int cnt = 0;
+                Ivar *ivs = class_copyIvarList(c, &cnt);
+                for (unsigned int i = 0; ivs && i < cnt; i++) {
+                    ptrdiff_t off = ivar_getOffset(ivs[i]);
+                    if (off % 8) continue;
+                    uint64_t p = *(uint64_t *)((uint8_t *)(__bridge void *)o + off);
+                    if (!p || !looks_qobject(p)) continue;
+                    int dup = 0;
+                    for (int j = 0; j < n; j++) if (out[j] == p) dup = 1;
+                    if (!dup && n < max) out[n++] = p;
+                }
+                if (ivs) free(ivs);
+            }
+        }
+    }
+    return n;
+}
+
+// vt → (类名, metaobject 运行态地址)，带 64 项缓存（堆里同一个 vtable 会出现几十万次）
+static struct { uint64_t vt, mo; char cls[120]; } g_vtl[64];
+static int g_vtln = 0;
+
+static uint64_t vt_lookup(uint64_t vt, char *buf, int sz) {
+    for (int i = 0; i < g_vtln; i++)
+        if (g_vtl[i].vt == vt) {
+            if (buf) snprintf(buf, (size_t)sz, "%s", g_vtl[i].cls);
+            return g_vtl[i].mo;
+        }
+    static char tmp[120];
+    const char *nm = vt_class(vt, tmp, sizeof tmp);
+    uint64_t mo = 0;
+    if (nm) {
+        for (int i = 0; i <= 10 && !mo; i++) {
+            uint64_t fn = rd64(vt + (uint64_t)i * 8);
+            if (!fn || !in_text(fn)) continue;
+            uint64_t m = decode_adrp(fn);
+            if (m && in_rodata(m)) {
+                char b2[120];
+                const char *n2 = class_name_of(m, b2, sizeof b2);
+                if (n2 && !strcmp(n2, nm)) mo = m;
+            }
+        }
+    }
+    if (g_vtln < 64) {
+        g_vtl[g_vtln].vt = vt; g_vtl[g_vtln].mo = mo;
+        snprintf(g_vtl[g_vtln].cls, sizeof g_vtl[g_vtln].cls, "%s", nm ? nm : "");
+        g_vtln++;
+    }
+    if (buf) snprintf(buf, (size_t)sz, "%s", nm ? nm : "");
+    return nm ? mo : 0;
+}
+
+// ═══════════════ vtable 直方图：直接在堆里统计真实的 vptr → 类名 ═══════════════
+#define VTOP_MAX 4096
+static struct { uint64_t vt; int n; } g_vtop[VTOP_MAX];
+static int g_vtopn = 0;
+
+static void vtop_add(uint64_t vt) {
+    for (int i = 0; i < g_vtopn; i++) if (g_vtop[i].vt == vt) { g_vtop[i].n++; return; }
+    if (g_vtopn < VTOP_MAX) { g_vtop[g_vtopn].vt = vt; g_vtop[g_vtopn].n = 1; g_vtopn++; }
+}
+
+
+// 给一个 vtable 地址，按 Itanium ABI 逐个虚表槽试解出 Qt 类名（metaObject 未必在 +16）
+static bool plausible_class(const char *nm) {
+    if (!nm || strlen(nm) < 2 || strlen(nm) > 120) return false;
+    if (!isalpha((unsigned char)nm[0])) return false;
+    for (const char *p = nm; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (!(isalnum(ch) || ch == '_' || ch == ':' || ch == '<' || ch == '>' || ch == '~' || ch == ' ')) return false;
+    }
+    return nm[0] == 'Q' || strstr(nm, "::") != NULL || strstr(nm, "mmui") != NULL;
+}
+
+static const char *vt_class(uint64_t vt, char *buf, int sz) {
+    for (int i = 0; i <= 10; i++) {
+        uint64_t fn = rd64(vt + (uint64_t)i * 8);
+        if (!fn || !in_text(fn)) continue;
+        uint64_t mo = decode_adrp(fn);
+        if (!mo || !in_rodata(mo)) continue;
+        const char *nm = class_name_of(mo, buf, sz);
+        if (nm && plausible_class(nm)) return nm;
+    }
+    return NULL;
+}
+
+static void vtop_scan(void) {
+    g_vtopn = 0;
+    mach_vm_address_t addr = 0;
+    int regions = 0;
+    const size_t CH0 = 4 << 20, CHMIN = 64 << 10;
+    uint8_t *buf = (uint8_t *)malloc(CH0);
+    if (!buf) return;
+    while (regions < 20000) {
+        mach_vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t on = MACH_PORT_NULL;
+        if (mach_vm_region(g_task, &addr, &size, VM_REGION_BASIC_INFO_64,
+                           (vm_region_info_t)&info, &cnt, &on) != KERN_SUCCESS) break;
+        if (on != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), on);
+        regions++;
+        if (!size) break;
+        if ((info.protection & VM_PROT_WRITE) && !(info.protection & VM_PROT_EXECUTE)) {
+            mach_vm_address_t a = addr, end = addr + size;
+            size_t CH = CH0;
+            while (a < end) {
+                size_t n = (size_t)((end - a) < (mach_vm_address_t)CH ? (end - a) : (mach_vm_address_t)CH);
+                if (!raw_live_read(a, buf, n)) { if (CH > CHMIN) { CH /= 2; continue; } a += CHMIN; continue; }
+                for (size_t o = 0; o + 8 <= n; o += 8) {
+                    uint64_t v = *(uint64_t *)(buf + o);
+                    if (v && in_dc(v)) vtop_add(v);
+                }
+                a += n;
+                if (CH < CH0) CH *= 2;
+            }
+        }
+        addr += size;
+    }
+    free(buf);
+}
+
+
+
+// 判断地址是否是"合法的 ObjC 对象"：isa 必须命中已注册类表。
+// 之前直接 object_getClass(garbage) 会把微信打崩两次（SIGSEGV），这里先做只读校验。
+static bool is_objc_ptr(uint64_t addr) {
+    if (!addr || (addr & 7)) return false;
+    uint64_t isa = rd64(addr);
+    if (!isa) return false;
+    static Class *list = NULL;
+    static int cnt = 0;
+    if (!list) {
+        int n = objc_getClassList(NULL, 0);
+        if (n <= 0) return false;
+        list = (Class *)malloc(sizeof(Class) * (size_t)n);
+        if (!list) return false;
+        cnt = objc_getClassList(list, n);
+    }
+    // arm64e: isa 带 PAC/TBI 高位，先按原值比，再按去高位比
+    uint64_t cand[4] = { isa, isa & 0x0000000FFFFFFFFFull, isa & 0x00FFFFFFFFFFFFFFull, isa & 0xFFFFFFFFFFFull };
+    for (int i = 0; i < cnt; i++)
+        for (int k = 0; k < 4; k++)
+            if ((uint64_t)list[i] == cand[k]) return true;
+    return false;
+}
+
+// NSView 的 ivar 清单 + 指针值，用来找 Qt 的 QWindow 入口
+static void op_ivars(char *out, int n) {
+    NSWindow *w = main_win();
+    id cv = (id)w.contentView;
+    size_t used = 0;
+    used += snprintf(out, (size_t)n, "{\"win\":\"%s\",\"cv\":\"%s\",\"ivars\":[",
+                     object_getClassName((id)w), cv ? object_getClassName(cv) : "");
+    int first = 1;
+    for (Class c = object_getClass(cv); c; c = class_getSuperclass(c)) {
+        unsigned int cnt = 0;
+        Ivar *ivs = class_copyIvarList(c, &cnt);
+        for (unsigned int i = 0; ivs && i < cnt; i++) {
+            const char *nm = ivar_getName(ivs[i]);
+            ptrdiff_t off = ivar_getOffset(ivs[i]);
+            uint64_t v = (cv && off % 8 == 0) ? *(uint64_t *)((uint8_t *)(__bridge void *)cv + off) : 0;
+            char cls[128] = "";
+            const char *qc = v ? obj_class(v, cls, sizeof cls, NULL) : NULL;
+            if (used + 256 < (size_t)n)
+                used += snprintf(out + used, (size_t)n - used,
+                                 "%s{\"cls\":\"%s\",\"ivar\":\"%s\",\"off\":%lld,\"val\":\"0x%llx\",\"qt\":\"%s\"}",
+                                 first ? "" : ",", class_getName(c), nm ? nm : "", (long long)off,
+                                 (unsigned long long)v, qc ? qc : "");
+            first = 0;
+        }
+        if (ivs) free(ivs);
+    }
+    used += snprintf(out + used, (size_t)n - used, "]}");
+}
+
+
+// 任意 ObjC 对象：类名 + ivar 清单 + 指针值（顺带标出能解出的 Qt 类）
+static void op_nsdump(uint64_t addr, char *out, int n) {
+    if (!is_objc_ptr(addr)) { snprintf(out, (size_t)n, "{\"err\":\"not an objc object\"}"); return; }
+    id o = (__bridge id)(void *)addr;
+    size_t used = 0;
+    used += snprintf(out, (size_t)n, "{\"cls\":\"%s\",\"ivars\":[", object_getClassName(o));
+    int first = 1;
+    for (Class c = object_getClass(o); c; c = class_getSuperclass(c)) {
+        unsigned int cnt = 0;
+        Ivar *ivs = class_copyIvarList(c, &cnt);
+        for (unsigned int i = 0; ivs && i < cnt; i++) {
+            ptrdiff_t off = ivar_getOffset(ivs[i]);
+            if (off % 8) continue;
+            uint64_t v = *(uint64_t *)((uint8_t *)(__bridge void *)o + off);
+            char cls[128] = "";
+            const char *qc = v ? obj_class(v, cls, sizeof cls, NULL) : NULL;
+            if (used + 256 < (size_t)n)
+                used += snprintf(out + used, (size_t)n - used,
+                                 "%s{\"cls\":\"%s\",\"ivar\":\"%s\",\"off\":%lld,\"val\":\"0x%llx\",\"qt\":\"%s\"}",
+                                 first ? "" : ",", class_getName(c), ivar_getName(ivs[i]), (long long)off,
+                                 (unsigned long long)v, qc ? qc : "");
+            first = 0;
+        }
+        if (ivs) free(ivs);
+    }
+    used += snprintf(out + used, (size_t)n - used, "]}");
+}
+
+
+// ═══════════ 从 AppKit 对象反推 Qt 对象：collect_qobjects ═══════════
+static bool looks_qobject(uint64_t v) {
+    if (!v || (v & 7)) return false;
+    uint64_t vt = rd64(v);
+    if (!vt || !in_rodata(vt)) return false;
+    char b[120];
+    return vt_lookup(vt, b, sizeof b) != 0;
+}
+
+static int push_uniq(uint64_t *out, int n, int max, uint64_t v) {
+    for (int i = 0; i < n; i++) if (out[i] == v) return n;
+    if (n < max) out[n++] = v;
+    return n;
+}
+
+// 扫一个 ObjC 对象的 ivar（含一层：ivar 指向的 ObjC 对象的 ivar），收集像 QObject 的指针
+static int collect_qobjects(id o, uint64_t *out, int n, int max, int depth) {
+    if (!o || depth > 2) return n;
+    for (Class c = object_getClass(o); c; c = class_getSuperclass(c)) {
+        unsigned int cnt = 0;
+        Ivar *ivs = class_copyIvarList(c, &cnt);
+        for (unsigned int i = 0; ivs && i < cnt; i++) {
+            ptrdiff_t off = ivar_getOffset(ivs[i]);
+            if (off % 8) continue;
+            uint64_t v = *(uint64_t *)((uint8_t *)(__bridge void *)o + off);
+            if (!v || (v & 7)) continue;
+            if (looks_qobject(v)) { n = push_uniq(out, n, max, v); continue; }
+            if (depth < 2 && is_objc_ptr(v)) n = collect_qobjects((__bridge id)(void *)v, out, n, max, depth + 1);
+        }
+        if (ivs) free(ivs);
+    }
+    return n;
+}
+
+static void op_qtroot(char *out, int n) {
+    uint64_t roots[64];
+    int nr = 0;
+    nr = collect_qobjects(NSApp, roots, nr, 64, 0);
+    if (NSApp.delegate) nr = collect_qobjects(NSApp.delegate, roots, nr, 64, 0);
+    for (NSWindow *w in [NSApp windows]) {
+        nr = collect_qobjects(w, roots, nr, 64, 0);
+        NSView *cv = w.contentView;
+        if (cv) nr = collect_qobjects(cv, roots, nr, 64, 0);
+        for (NSView *v in cv.subviews) nr = collect_qobjects(v, roots, nr, 64, 0);
+    }
+    size_t used = 0;
+    used += snprintf(out, (size_t)n, "{\"roots\":[");
+    for (int i = 0; i < nr && used + 200 < (size_t)n; i++) {
+        char cls[120] = "?";
+        uint64_t vt = rd64(roots[i]);
+        vt_lookup(vt, cls, sizeof cls);
+        used += snprintf(out + used, (size_t)n - used, "%s{\"addr\":\"0x%llx\",\"cls\":\"%s\"}",
+                         i ? "," : "", (unsigned long long)roots[i], cls);
+    }
+    used += snprintf(out + used, (size_t)n - used, "],\"count\":%d}", nr);
+}
+
+// 从一个 QObject 出发按 QObject::children 递归打印
+static int qwalk_lines(uint64_t obj, int depth, int maxdepth, char *out, int n, int *used) {
+    char cls[120] = "?";
+    uint64_t vt = rd64(obj);
+    if (!vt_lookup(vt, cls, sizeof cls)) snprintf(cls, sizeof cls, "?");
+    int lines = 0;
+    if (*used + 220 < n)
+        *used += snprintf(out + *used, (size_t)(n - *used), "%*s%s @0x%llx\n",
+                          depth * 2, "", cls, (unsigned long long)obj);
+    lines++;
+    if (depth >= maxdepth || lines > 4000) return lines;
+    uint64_t kids[512];
+    int k = qt_children(obj, kids, 512);
+    for (int i = 0; i < k && k > 0; i++) lines += qwalk_lines(kids[i], depth + 1, maxdepth, out, n, used);
+    return lines;
+}
+
+static void op_qwalk(uint64_t addr, int depth, char *out, int n) {
+    size_t used = 0;
+    int lines = 0;
+    used += snprintf(out, (size_t)n, "{\"tree\":\"");
+    lines = qwalk_lines(addr, 0, depth, out, n, (int *)&used);
+    if (used + 24 < (size_t)n) used += snprintf(out + used, (size_t)n - used, "\",\"lines\":%d}", lines);
+}
+
+static void handle(const char *line, char *out, int outn) {
+    char id[64] = {0}, op[32] = {0};
+    jstr(line, "id", id, sizeof id);
+    if (!jstr(line, "op", op, sizeof op)) {
+        snprintf(out, outn, "{\"id\":\"%s\",\"ok\":false,\"code\":1,\"data\":{\"error\":\"no op\"}}\n", id);
+        return;
+    }
+    struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
+    int code = 0;
+    char data[4096] = {0};
+    int ok = 1;
+
+    if (!strcmp(op, "ping")) {
+        snprintf(data, sizeof data,
+                 "{\"pid\":%d,\"version\":\"%s\",\"build\":\"%s\",\"active\":%s,\"windows\":%lu}",
+                 getpid(),
+                 (const char *)[[[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] description] UTF8String] ?: "?",
+                 (const char *)[[[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] description] UTF8String] ?: "?",
+                 NSApp.isActive ? "true" : "false", (unsigned long)NSApp.windows.count);
+    } else if (!strcmp(op, "status")) {
+        op_status(data, sizeof data);
+    } else if (!strcmp(op, "resolve")) {
+        op_resolve(data, sizeof data);
+    } else if (!strcmp(op, "hook")) {
+        op_hook(data, sizeof data, &code);
+        ok = (code == 0);
+    } else if (!strcmp(op, "capture")) {
+        op_capture(data, sizeof data);
+    } else if (!strcmp(op, "locate")) {
+        int force = 1;
+        __block int okk = 0;
+        on_main(^{ okk = locate(force != 0) ? 1 : 0; });
+        ok = okk; code = ok ? 0 : 2;
+        snprintf(data, sizeof data, "{\"located\":%s,\"err\":\"%s\"}", ok ? "true" : "false", g_last_err);
+    } else if (!strcmp(op, "diag")) {
+        QtClass v = find_class_known("mmui::ChatInputView");
+        QtClass f = find_class_known("mmui::ChatInputField");
+        snprintf(data, sizeof data,
+                 "{\"slide\":\"0x%llx\",\"build\":\"%s\","
+                 "\"view\":{\"ok\":%s,\"mo\":\"0x%llx\",\"vt\":\"0x%llx\",\"mc\":\"0x%llx\"},"
+                 "\"field\":{\"ok\":%s,\"mo\":\"0x%llx\",\"vt\":\"0x%llx\",\"mc\":\"0x%llx\"},"
+                 "\"sdata\":\"0x%llx\"}",
+                 (unsigned long long)g_slide, g_build,
+                 v.ok ? "true" : "false", (unsigned long long)v.metaobj,
+                 (unsigned long long)v.vtable, (unsigned long long)v.qt_metacall,
+                 f.ok ? "true" : "false", (unsigned long long)f.metaobj,
+                 (unsigned long long)f.vtable, (unsigned long long)f.qt_metacall,
+                 (unsigned long long)rd64(v.metaobj + 8));
+    } else if (!strcmp(op, "focus")) {
+        __block int done = 0;
+        on_main(^{
+            NSWindow *w = main_win();
+            if (!w) return;
+            [NSApp activateIgnoringOtherApps:YES];
+            [w makeKeyAndOrderFront:nil];
+            done = 1;
+        });
+        snprintf(data, sizeof data, "{\"focused\":%s}", done ? "true" : "false");
+        ok = done; code = done ? 0 : 3;
+    } else if (!strcmp(op, "qinfo")) {
+        // 一个 QObject 的类名 / 父对象 / 子对象清单（按 d_ptr 布局：q_ptr@8 parent@16 children@24）
+        uint64_t o = jaddr(line, "addr", 0);
+        char c0[120] = {0}, pc[120] = {0};
+        uint64_t vt = rd64(o), dp = rd64(o + 8);
+        if (vt) vt_lookup(vt, c0, sizeof c0);
+        uint64_t par = dp ? rd64(dp + 16) : 0;
+        if (par) { uint64_t pvt = rd64(par); if (pvt) vt_lookup(pvt, pc, sizeof pc); }
+        char kids[2048]; size_t ku = 0;
+        ku += snprintf(kids + ku, sizeof kids - ku, "[");
+        uint64_t kid_arr[64];
+        int kc2 = qt_children(o, kid_arr, 64);
+        int kn = 0;
+        for (int i = 0; i < kc2 && kn < 24; i++) {
+            uint64_t p = kid_arr[i];
+            char kc[120] = {0};
+            uint64_t kvt = rd64(p);
+            if (kvt) vt_lookup(kvt, kc, sizeof kc);
+            ku += snprintf(kids + ku, sizeof kids - ku, "%s{\"addr\":\"0x%llx\",\"cls\":\"%s\"}",
+                           kn ? "," : "", (unsigned long long)p, kc);
+            kn++;
+        }
+        ku += snprintf(kids + ku, sizeof kids - ku, "]");
+        char out[4096];
+        snprintf(out, sizeof out, "{\"addr\":\"0x%llx\",\"cls\":\"%s\",\"dp\":\"0x%llx\",\"parent\":\"0x%llx\",\"pcls\":\"%s\",\"kids\":%s,\"nk\":%d}",
+                 (unsigned long long)o, c0, (unsigned long long)dp, (unsigned long long)par, pc, kids, kn);
+        snprintf(data, sizeof data, "%s", out);
+    } else if (!strcmp(op, "settext")) {
+        uint64_t w = jaddr(line, "addr", 0);
+        char text[2048] = {0}; jstr(line, "text", text, sizeof text);
+        NSString *nsText = [NSString stringWithUTF8String:text] ?: @"";
+        __block int sok = 0;
+        on_main(^{ sok = set_text(w, nsText.UTF8String) ? 1 : 0; });
+        snprintf(data, sizeof data, "{\"addr\":\"0x%llx\",\"set\":%d,\"chars\":%d}", (unsigned long long)w, sok, (int)strlen(text));
+    } else if (!strcmp(op, "sendonly")) {
+        // 直接对给定地址调 Send（空输入是安全空转）；dry=1 只回报 obj+0x200 的形态供判断
+        uint64_t view = jaddr(line, "view", 0);
+        double dd = 0; jnum(line, "dry", &dd); int dry = (int)dd;
+        double dan = 0; jnum(line, "action", &dan); int action = (int)dan;
+        __block uint64_t st = 0;
+        __block int st_ok = 0, sent = -1;
+        __block StrBox sc = {};
+        on_main(^{
+            st = rd64(view + 0x200);
+            st_ok = (st && in_img(rd64(st))) ? 1 : 0;
+            if (st_ok) { uint64_t svt = rd64(st); if (svt) vt_lookup(svt, sc.s, sizeof sc.s); }
+            if (!dry) sent = trigger_send(view, action) ? 1 : 0;
+        });
+        snprintf(data, sizeof data,
+                 "{\"view\":\"0x%llx\",\"state_200\":\"0x%llx\",\"state_ok\":%d,\"state_cls\":\"%s\",\"sent\":%d,\"action\":%d}",
+                 (unsigned long long)view, (unsigned long long)st, st_ok, sc.s, sent, action);
+    } else if (!strcmp(op, "kids")) {
+        // 在 d_ptr 偏移 off 处按 QList 布局试解，回传前 8 个元素类名
+        uint64_t o = jaddr(line, "addr", 0);
+        double dof = 0; jnum(line, "off", &dof); int off = (int)dof;
+        uint64_t dp = rd64(o + 8);
+        char kb[1024]; size_t ku = 0; ku += snprintf(kb + ku, sizeof kb - ku, "[");
+        int kn = 0;
+        uint64_t d = dp ? rd64(dp + (uint64_t)off) : 0;
+        if (d && in_img(d)) {
+            int64_t beg = (int64_t)rd64(d + 16), e2 = (int64_t)rd64(d + 24);
+            if (beg >= 0 && e2 >= beg && e2 - beg < 4096) {
+                for (int64_t i = beg; i < e2 && kn < 8; i++) {
+                    uint64_t p = rd64(d + 32 + (uint64_t)i * 8);
+                    if (!p) continue;
+                    char kc[120] = {0}; uint64_t kv = rd64(p);
+                    if (kv) vt_lookup(kv, kc, sizeof kc);
+                    ku += snprintf(kb + ku, sizeof kb - ku, "%s{\"a\":\"0x%llx\",\"c\":\"%s\"}", kn ? "," : "", (unsigned long long)p, kc);
+                    kn++;
+                }
+            }
+        }
+        ku += snprintf(kb + ku, sizeof kb - ku, "]");
+        snprintf(data, sizeof data, "{\"addr\":\"0x%llx\",\"off\":%d,\"dp\":\"0x%llx\",\"list\":\"0x%llx\",\"kids\":%s,\"n\":%d}",
+                 (unsigned long long)o, off, (unsigned long long)dp, (unsigned long long)(dp ? rd64(dp + (uint64_t)off) : 0), kb, kn);
+    } else if (!strcmp(op, "sendat")) {
+        // 对指定 ChatInputView 地址：找 QTextEdit 子对象 → setPlainText → Send
+        uint64_t view = jaddr(line, "view", 0);
+        double dd = 0; jnum(line, "dry", &dd); int dry = (int)dd;
+        double dan = 0; jnum(line, "action", &dan); int action = (int)dan;
+        char text[2048] = {0}; jstr(line, "text", text, sizeof text);
+        NSString *nsText = [NSString stringWithUTF8String:text] ?: @"";
+        __block StrBox vc = {};
+        __block uint64_t child = 0;
+        __block int typed = -1, sent = -1;
+        on_main(^{
+            uint64_t vvt = rd64(view); if (vvt) vt_lookup(vvt, vc.s, sizeof vc.s);
+            child = find_child(view, "QTextEdit", 4, NULL, 0);
+            if (!child) child = find_child(view, "ChatInputField", 4, NULL, 0);
+            if (!dry && child) {
+                typed = set_text(child, nsText.UTF8String) ? 1 : 0;
+                usleep(120000);
+                sent = trigger_send(view, action) ? 1 : 0;
+            }
+        });
+        snprintf(data, sizeof data,
+                 "{\"view\":\"0x%llx\",\"vcls\":\"%s\",\"child\":\"0x%llx\",\"typed\":%d,\"sent\":%d,\"action\":%d,\"chars\":%d}",
+                 (unsigned long long)view, vc.s, (unsigned long long)child, typed, sent, action, (int)strlen(text));
+    } else if (!strcmp(op, "qobjs")) {
+        // 枚举进程里所有"真 QObject"（[0]=rodata 里的 vptr，[8]=d_ptr，d_ptr->q_ptr==self），按类名过滤
+        char sub[96] = {0}; jstr(line, "name", sub, sizeof sub);
+        double dm = 0; jnum(line, "max", &dm); int maxn = dm > 0 ? (int)dm : 24;
+        static uint8_t sb[64 << 10];
+        uint64_t lo = (uint64_t)sb, hi = lo + sizeof sb;
+        char out[6144]; size_t used = 0;
+        used += snprintf(out + used, sizeof out - used, "{\"name\":\"%s\",\"objs\":[", sub);
+        mach_vm_address_t a = 0; int guard = 0, nn = 0, seen = 0;
+        while (guard++ < 20000 && nn < maxn) {
+            mach_vm_size_t size = 0; vm_region_basic_info_data_64_t info;
+            mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t on = MACH_PORT_NULL;
+            if (mach_vm_region(g_task, &a, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &on) != KERN_SUCCESS) break;
+            if (on != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), on);
+            if (!size) break;
+            if (a <= hi && a + size >= lo) { a += size; continue; }
+            if ((info.protection & VM_PROT_WRITE) && !(info.protection & VM_PROT_EXECUTE) &&
+                a >= 0x100000000ull && a < 0x800000000000ull) {
+                mach_vm_address_t p = a, end = a + size;
+                while (p < end && nn < maxn) {
+                    size_t n = (size_t)((end - p) < (mach_vm_address_t)sizeof sb ? (end - p) : (mach_vm_address_t)sizeof sb);
+                    memset(sb, 0, sizeof sb);
+                    if (!raw_live_read(p, sb, n)) { p += n; continue; }
+                    for (size_t o = 0; o + 8 <= n && nn < maxn; o += 8) {
+                        uint64_t obj = p + o, vt = *(uint64_t *)(sb + o);
+                        if (!vt || (vt & 7) || !in_rodata(vt)) continue;
+                        uint64_t dp = *((uint64_t *)(sb + o) + 1);
+                        if (!dp || (dp & 7)) continue;
+                        if (rd64(dp + 8) != obj) continue;          // 真 QObject
+                        char cls[120] = {0};
+                        if (!vt_lookup(vt, cls, sizeof cls) || !cls[0]) continue;
+                        if (sub[0] && !strstr(cls, sub)) continue;
+                        seen++;
+                        used += snprintf(out + used, sizeof out - used, "%s{\"addr\":\"0x%llx\",\"cls\":\"%s\"}",
+                                         nn ? "," : "", (unsigned long long)obj, cls);
+                        nn++;
+                    }
+                    p += n;
+                }
+            }
+            a += size;
+        }
+        used += snprintf(out + used, sizeof out - used, "],\"n\":%d}", nn);
+        snprintf(data, sizeof data, "%s", out);
+    } else if (!strcmp(op, "probe_obj")) {
+        // 用栈缓冲扫描（不留堆缓冲，避免扫到自己的副本），命中 vt 后立刻校验 QObject 布局
+        double dv = 0; jnum(line, "vt", &dv); uint64_t vt = (uint64_t)dv;
+        char out[4096]; size_t used = 0;
+        used += snprintf(out + used, sizeof out - used, "{\"vt\":\"0x%llx\",\"hits\":[", (unsigned long long)vt);
+        static uint8_t sbuf[64 << 10];
+        uint64_t stk_lo = (uint64_t)sbuf, stk_hi = stk_lo + sizeof sbuf;
+        mach_vm_address_t a = 0; int guard = 0, nh = 0, cand = 0;
+        while (guard++ < 20000 && nh < 6) {
+            mach_vm_size_t size = 0; vm_region_basic_info_data_64_t info;
+            mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t on = MACH_PORT_NULL;
+            if (mach_vm_region(g_task, &a, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &on) != KERN_SUCCESS) break;
+            if (on != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), on);
+            if (!size) break;
+            if (a <= stk_hi && a + size >= stk_lo) { a += size; continue; }
+            if ((info.protection & VM_PROT_WRITE) && !(info.protection & VM_PROT_EXECUTE) &&
+                a >= 0x100000000ull && a < 0x800000000000ull) {
+                mach_vm_address_t p = a, end = a + size;
+                while (p < end && nh < 6) {
+                    size_t n = (size_t)((end - p) < (mach_vm_address_t)sizeof sbuf ? (end - p) : (mach_vm_address_t)sizeof sbuf);
+                    memset(sbuf, 0, sizeof sbuf);                 // 失败/短读时不能留上一块的残字节
+                    if (!raw_live_read(p, sbuf, n)) { p += n; continue; }
+                    for (size_t o = 0; o + 8 <= n && nh < 6; o += 8) {
+                        if (*(uint64_t *)(sbuf + o) != vt) continue;
+                        uint64_t obj = p + o, v0 = rd64(obj), dp = rd64(obj + 8);
+                        if (v0 != vt) continue;
+                        cand++;
+                        int q8 = 0, q0 = 0, q16 = 0;
+                        if (dp) { q8 = rd64(dp + 8) == obj; q0 = rd64(dp) == obj; q16 = rd64(dp + 16) == obj; }
+                        used += snprintf(out + used, sizeof out - used,
+                                         "%s{\"addr\":\"0x%llx\",\"dp\":\"0x%llx\",\"q8\":%d,\"q0\":%d,\"q16\":%d,\"w2\":\"0x%llx\"}",
+                                         nh ? "," : "", (unsigned long long)obj, (unsigned long long)dp, q8, q0, q16,
+                                         (unsigned long long)rd64(obj + 16));
+                        nh++;
+                    }
+                    p += n;
+                }
+            }
+            a += size;
+        }
+        used += snprintf(out + used, sizeof out - used, "],\"n\":%d,\"cand\":%d}", nh, cand);
+        snprintf(data, sizeof data, "%s", out);
+    } else if (!strcmp(op, "autosend")) {
+        // 一次扫描内完成：找 ChatInputView 实例 → 校验 QObject 布局 → setPlainText → Send
+        double dv = 0; jnum(line, "vt", &dv);
+        uint64_t vt = (uint64_t)dv;
+        double dd = 0; jnum(line, "dry", &dd); int dry = (int)dd;
+        double da = 0; jnum(line, "action", &da); int action = (int)da;
+        char text[2048] = {0}; jstr(line, "text", text, sizeof text);
+        static struct { uint64_t a, b; } r2[4096]; int nr2 = 0;
+        { mach_vm_address_t q = 0; int g2 = 0;
+          while (g2++ < 20000 && nr2 < 4096) {
+              mach_vm_size_t sz = 0; vm_region_basic_info_data_64_t in2;
+              mach_msg_type_number_t c2 = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t o2 = MACH_PORT_NULL;
+              if (mach_vm_region(g_task, &q, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&in2, &c2, &o2) != KERN_SUCCESS) break;
+              if (o2 != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), o2);
+              if (!sz) break;
+              if ((in2.protection & VM_PROT_WRITE) && !(in2.protection & VM_PROT_EXECUTE)) { r2[nr2].a = q; r2[nr2].b = q + sz; nr2++; }
+              q += sz;
+          } }
+        size_t CH2 = 4 << 20, CHM2 = 64 << 10;
+        uint8_t *b2 = (uint8_t *)malloc(CH2);
+        note_scratch(b2, CH2);
+        mach_vm_address_t p2 = 0; int g3 = 0, found = 0; char cls2[120] = {0};
+        uint64_t objFound = 0;
+        while (b2 && g3++ < 20000 && !found) {
+            mach_vm_size_t sz = 0; vm_region_basic_info_data_64_t in2;
+            mach_msg_type_number_t c2 = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t o2 = MACH_PORT_NULL;
+            if (mach_vm_region(g_task, &p2, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&in2, &c2, &o2) != KERN_SUCCESS) break;
+            if (o2 != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), o2);
+            if (!sz) break;
+            if (is_self_region(p2, sz)) { p2 += sz; continue; }
+            if ((in2.protection & VM_PROT_WRITE) && !(in2.protection & VM_PROT_EXECUTE)) {
+                mach_vm_address_t a2 = p2, e2 = p2 + sz; size_t ch2 = CH2;
+                while (a2 < e2 && !found) {
+                    size_t n2 = (size_t)((e2 - a2) < (mach_vm_address_t)ch2 ? (e2 - a2) : (mach_vm_address_t)ch2);
+                    if (!raw_live_read(a2, b2, n2)) { if (ch2 > CHM2) { ch2 /= 2; continue; } a2 += CHM2; continue; }
+                    for (size_t o3 = 0; o3 + 8 <= n2; o3 += 8) {
+                        if (*(uint64_t *)(b2 + o3) != vt) continue;
+                        uint64_t obj = a2 + o3;
+                        uint64_t v0 = rd64(obj), dp = rd64(obj + 8);
+                        if (v0 != vt || !dp) continue;
+                        int inw = 0;
+                        for (int i = 0; i < nr2; i++) if (dp >= r2[i].a && dp < r2[i].b) { inw = 1; break; }
+                        if (!inw || rd64(dp + 8) != obj) continue;      // q_ptr 必须回指
+                        objFound = obj; found = 1; break;
+                    }
+                    a2 += n2; if (ch2 < CH2) ch2 *= 2;
+                }
+            }
+            p2 += sz;
+        }
+        if (b2) free(b2);
+        if (!found) { snprintf(data, sizeof data, "{\"found\":false,\"vt\":\"0x%llx\"}", (unsigned long long)vt); }
+        else {
+            obj_class(objFound, cls2, sizeof cls2, NULL);
+            char childInfo[160] = {0};
+            int sent = -1, typed = -1;
+            if (!dry) {
+                uint64_t child = find_child(objFound, "QTextEdit", 0, NULL, 0);
+                if (!child) child = find_child(objFound, "Input", 0, NULL, 0);
+                if (!child) child = find_child(objFound, "Edit", 0, NULL, 0);
+                if (child) {
+                    snprintf(childInfo, sizeof childInfo, "0x%llx", (unsigned long long)child);
+                    typed = set_text(child, text) ? 1 : 0;
+                    usleep(80000);
+                    sent = trigger_send(objFound, action) ? 1 : 0;
+                }
+            }
+            snprintf(data, sizeof data,
+                     "{\"found\":true,\"obj\":\"0x%llx\",\"cls\":\"%s\",\"child\":\"%s\",\"typed\":%d,\"sent\":%d,\"action\":%d,\"chars\":%d}",
+                     (unsigned long long)objFound, cls2, childInfo, typed, sent, action, (int)strlen(text));
+        }
+    } else if (!strcmp(op, "vfind")) {
+        // 按"类名包含子串"找活对象：堆里每个字 X，若 X 指向可写区且 rd64(X) 在只读段并能解出类名
+        char sub[96] = {0};
+        jstr(line, "name", sub, sizeof sub);
+        static struct { uint64_t a, b; } rng[4096];
+        int nr = 0;
+        { mach_vm_address_t a = 0; int guard = 0;
+          while (guard++ < 20000 && nr < 4096) {
+              mach_vm_size_t size = 0; vm_region_basic_info_data_64_t info;
+              mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t on = MACH_PORT_NULL;
+              if (mach_vm_region(g_task, &a, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &on) != KERN_SUCCESS) break;
+              if (on != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), on);
+              if (!size) break;
+              if ((info.protection & VM_PROT_WRITE) && !(info.protection & VM_PROT_EXECUTE)) { rng[nr].a = a; rng[nr].b = a + size; nr++; }
+              a += size;
+          } }
+        size_t CH = 4 << 20, CHMIN = 64 << 10;
+        uint8_t *buf = (uint8_t *)malloc(CH);
+        note_scratch(buf, CH);
+        mach_vm_address_t a = 0; int guard = 0, nh = 0;
+        char out[4096]; size_t used = 0;
+        used += snprintf(out + used, sizeof out - used, "{\"name\":\"%s\",\"hits\":[", sub);
+        while (buf && guard++ < 20000 && nh < 8) {
+            mach_vm_size_t size = 0; vm_region_basic_info_data_64_t info;
+            mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t on = MACH_PORT_NULL;
+            if (mach_vm_region(g_task, &a, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &on) != KERN_SUCCESS) break;
+            if (on != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), on);
+            if (!size) break;
+            if (is_self_region(a, size)) { a += size; continue; }
+            if ((info.protection & VM_PROT_WRITE) && !(info.protection & VM_PROT_EXECUTE)) {
+                mach_vm_address_t p = a, end = a + size; size_t ch = CH;
+                while (p < end && nh < 8) {
+                    size_t n = (size_t)((end - p) < (mach_vm_address_t)ch ? (end - p) : (mach_vm_address_t)ch);
+                    if (!raw_live_read(p, buf, n)) { if (ch > CHMIN) { ch /= 2; continue; } p += CHMIN; continue; }
+                    for (size_t o = 0; o + 8 <= n && nh < 8; o += 8) {
+                        uint64_t x = *(uint64_t *)(buf + o);
+                        if (x < 0x100000000ull || (x & 7)) continue;
+                        int inw = 0;
+                        for (int i = 0; i < nr; i++) if (x >= rng[i].a && x < rng[i].b) { inw = 1; break; }
+                        if (!inw) continue;
+                        uint64_t vt = rd64(x);
+                        if (!vt || !in_rodata(vt)) continue;
+                        char cls[120] = {0};
+                        if (!vt_lookup(vt, cls, sizeof cls)) continue;
+                        if (sub[0] && !strstr(cls, sub)) continue;
+                        used += snprintf(out + used, sizeof out - used,
+                                         "%s{\"addr\":\"0x%llx\",\"cls\":\"%s\",\"at\":\"0x%llx\",\"w1\":\"0x%llx\"}",
+                                         nh ? "," : "", (unsigned long long)x, cls,
+                                         (unsigned long long)(p + o), (unsigned long long)rd64(x + 8));
+                        nh++;
+                    }
+                    p += n; if (ch < CH) ch *= 2;
+                }
+            }
+            a += size;
+        }
+        if (buf) free(buf);
+        used += snprintf(out + used, sizeof out - used, "],\"n\":%d}", nh);
+        snprintf(data, sizeof data, "%s", out);
+    } else if (!strcmp(op, "findq")) {
+        // 精确找某个 8 字节值（通常是 vtable 指针）在可写内存里的出现位置，并回读上下文
+        double dv = 0; jnum(line, "vt", &dv);
+        uint64_t want = (uint64_t)dv;
+        if (!want) { snprintf(data, sizeof data, "{\"err\":\"vt required\"}"); }
+        else {
+            char out[4096]; size_t used = 0;
+            used += snprintf(out + used, sizeof out - used, "{\"vt\":\"0x%llx\",\"hits\":[",
+                             (unsigned long long)want);
+            int nh = 0; size_t CH = 4 << 20, CHMIN = 64 << 10;
+            uint8_t *buf = (uint8_t *)malloc(CH);
+            note_scratch(buf, CH);
+            mach_vm_address_t addr = 0;
+            int regions = 0;
+            while (buf && regions++ < 20000 && nh < 8) {
+                mach_vm_size_t size = 0;
+                vm_region_basic_info_data_64_t info;
+                mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+                mach_port_t on = MACH_PORT_NULL;
+                if (mach_vm_region(g_task, &addr, &size, VM_REGION_BASIC_INFO_64,
+                                   (vm_region_info_t)&info, &cnt, &on) != KERN_SUCCESS) break;
+                if (on != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), on);
+                if (!size) break;
+                if (is_self_region(addr, size)) { addr += size; continue; }
+                if ((info.protection & VM_PROT_WRITE) && !(info.protection & VM_PROT_EXECUTE)) {
+                    mach_vm_address_t a = addr, end = addr + size;
+                    size_t ch = CH;
+                    while (a < end && nh < 8) {
+                        size_t n = (size_t)((end - a) < (mach_vm_address_t)ch ? (end - a) : (mach_vm_address_t)ch);
+                        if (!raw_live_read(a, buf, n)) { if (ch > CHMIN) { ch /= 2; continue; } a += CHMIN; continue; }
+                        for (size_t o = 0; o + 8 <= n && nh < 8; o += 8) {
+                            if (*(uint64_t *)(buf + o) != want) continue;
+                            uint64_t obj = a + o;
+                            used += snprintf(out + used, sizeof out - used,
+                                             "%s{\"addr\":\"0x%llx\",\"w\":[\"0x%llx\",\"0x%llx\",\"0x%llx\",\"0x%llx\"]}",
+                                             nh ? "," : "", (unsigned long long)obj,
+                                             (unsigned long long)rd64(obj), (unsigned long long)rd64(obj + 8),
+                                             (unsigned long long)rd64(obj + 16), (unsigned long long)rd64(obj + 24));
+                            nh++;
+                        }
+                        a += n;
+                        if (ch < CH) ch *= 2;
+                    }
+                }
+                addr += size;
+            }
+            if (buf) free(buf);
+            used += snprintf(out + used, sizeof out - used, "],\"n\":%d}", nh);
+            snprintf(data, sizeof data, "%s", out);
+        }
+    } else if (!strcmp(op, "click2")) {
+        double cx = 0, cy = 0;
+        int mode = 0;
+        jnum(line, "x", &cx); jnum(line, "y", &cy); jnum(line, "mode", (double *)0);
+        { double m = 0; jnum(line, "mode", &m); mode = (int)m; }
+        NSWindow *w = main_win();
+        if (!w) { snprintf(data, sizeof data, "{\"err\":\"no window\"}"); }
+        else {
+            NSPoint p = NSMakePoint(cx, cy);                 // 窗口坐标（左下原点）
+            NSTimeInterval t = [NSDate timeIntervalSinceReferenceDate];
+            NSEvent *dn = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:p
+                                             modifierFlags:0 timestamp:t windowNumber:w.windowNumber
+                                                  context:nil eventNumber:0 clickCount:1 pressure:1.0];
+            NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:p
+                                             modifierFlags:0 timestamp:t windowNumber:w.windowNumber
+                                                  context:nil eventNumber:0 clickCount:1 pressure:0.0];
+            if (mode == 1) {
+                NSPoint sp = [w convertPointToScreen:p];
+                CGEventRef cd = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, CGPointMake(sp.x + 0, (CGFloat)sp.y), kCGMouseButtonLeft);
+                CGEventRef cu = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, CGPointMake(sp.x, (CGFloat)sp.y), kCGMouseButtonLeft);
+                CGEventPostToPid(getpid(), cd); usleep(30000); CGEventPostToPid(getpid(), cu);
+                if (cd) CFRelease(cd); if (cu) CFRelease(cu);
+            } else if (mode == 2) {
+                [w sendEvent:dn]; usleep(20000); [w sendEvent:up];
+            } else {
+                [NSApp postEvent:dn atStart:NO]; usleep(20000); [NSApp postEvent:up atStart:NO];
+            }
+            usleep(700000);
+            usleep(100000);
+            NSWindow *mw = main_win();
+            snprintf(data, sizeof data, "{\"clicked\":true,\"mode\":%d,\"key\":%s,\"num\":%ld}",
+                     mode, (mw && mw.isKeyWindow) ? "true" : "false", (long)(mw ? mw.windowNumber : 0));
+        }
+    } else if (!strcmp(op, "activate")) {
+        NSRunningApplication *me = [NSRunningApplication currentApplication];
+        BOOL ok = [me activateWithOptions:NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps];
+        usleep(300000);
+        snprintf(data, sizeof data, "{\"activate\":%s,\"isActive\":%s,\"policy\":%ld}",
+                 ok ? "true" : "false", [NSApp isActive] ? "true" : "false",
+                 (long)[me activationPolicy]);
+    } else if (!strcmp(op, "click")) {
+        // 进程内投递真实 NSEvent（不是 CGEventPostToPid），Qt 会按普通鼠标事件处理。
+        double cx = 0, cy = 0;
+        if (!jnum(line, "x", &cx) || !jnum(line, "y", &cy)) { code = 1; ok = 0; snprintf(data, sizeof data, "{}"); }
+        else {
+            __block int done = 0;
+            __block double hit_x = 0, hit_y = 0;
+            on_main(^{
+                NSWindow *w = main_win();
+                if (!w) return;
+                [NSApp activateIgnoringOtherApps:YES];
+                [w makeKeyAndOrderFront:nil];
+                NSPoint p = NSMakePoint(cx, cy);
+                NSEvent *down = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:p
+                                              modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                                               windowNumber:w.windowNumber context:nil
+                                              eventNumber:0 clickCount:1 pressure:1.0];
+                NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:p
+                                            modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime + 0.02
+                                             windowNumber:w.windowNumber context:nil
+                                            eventNumber:0 clickCount:1 pressure:0.0];
+                [w sendEvent:down];
+                [w sendEvent:up];
+                hit_x = cx; hit_y = cy; done = 1;
+            });
+            snprintf(data, sizeof data, "{\"clicked\":%s,\"x\":%.0f,\"y\":%.0f}",
+                     done ? "true" : "false", hit_x, hit_y);
+            ok = done; code = done ? 0 : 3;
+        }
+    } else if (!strcmp(op, "qtroot")) {
+        op_qtroot(data, (int)sizeof data);
+    } else if (!strcmp(op, "qwalk")) {
+        double a = 0, d = 4;
+        jnum(line, "addr", &a); jnum(line, "depth", &d);
+        op_qwalk((uint64_t)a, (int)d, data, (int)sizeof data);
+    } else if (!strcmp(op, "wins")) {
+        char buf[4096]; size_t used = 0;
+        used += snprintf(buf + used, sizeof buf - used, "{\"windows\":[");
+        int n = 0;
+        for (NSWindow *w in [NSApp windows]) {
+            if (n++ >= 12) break;
+            NSRect f = w.frame;
+            const char *cls = object_getClassName(w);
+            used += snprintf(buf + used, sizeof buf - used,
+                             "%s{\"addr\":\"0x%llx\",\"n\":%ld,\"cls\":\"%s\",\"title\":\"%s\",\"vis\":%s,"
+                             "\"x\":%.0f,\"y\":%.0f,\"w\":%.0f,\"h\":%.0f,\"lvl\":%ld}",
+                             n > 1 ? "," : "", (unsigned long long)(uintptr_t)(__bridge void *)w,
+                             (long)w.windowNumber, cls ?: "?",
+                             w.title.UTF8String ?: "", w.isVisible ? "true" : "false",
+                             f.origin.x, f.origin.y, f.size.width, f.size.height, (long)w.level);
+        }
+        snprintf(buf + used, sizeof buf - used, "],\"count\":%d}", n);
+        snprintf(data, sizeof data, "%s", buf);
+    } else if (!strcmp(op, "scan")) {
+        static const char *defaults[] = {"mmui::ChatInputView", "mmui::ChatInputField",
+                                         "QTextEdit", "QLineEdit", "mmui::ChatMessageView"};
+        char req[512] = {0};
+        const char *names[16];
+        size_t nnames = 0;
+        if (jstr(line, "class", req, sizeof req)) {
+            char *save = NULL;
+            for (char *t = strtok_r(req, ",", &save); t && nnames < 16; t = strtok_r(NULL, ",", &save))
+                names[nnames++] = strdup(t);
+        } else {
+            for (size_t i = 0; i < sizeof defaults / sizeof *defaults; i++) names[nnames++] = defaults[i];
+        }
+        int regions = 0, n = 0, tot = 0;
+        char buf[2048]; size_t used = 0;
+        used += snprintf(buf + used, sizeof buf - used, "{\"classes\":[");
+        for (size_t i = 0; i < nnames; i++) {
+            QtClass c = find_class(names[i]);
+            // 支持 "name@mo@vt"（十六进制偏移），便于不重编就试任意类
+            const char *at1 = strchr(names[i], '@');
+            if (at1) {
+                char nm2[128] = {0};
+                size_t l = (size_t)(at1 - names[i]);
+                if (l >= sizeof nm2) l = sizeof nm2 - 1;
+                memcpy(nm2, names[i], l);
+                const char *at2 = strchr(at1 + 1, '@');
+                uint64_t mo = strtoull(at1 + 1, NULL, 16);
+                uint64_t vt = at2 ? strtoull(at2 + 1, NULL, 16) : 0;
+                c.metaobj = mo; c.vtable = vt ? vt + g_slide : 0;   // metaobj 保持静态偏移，函数内部再加 slide
+                c.qt_metacall = vt ? rd64(c.vtable + 32) : 0; c.mo_idx = 2;
+                c.ok = mo != 0;
+                snprintf((char *)names[i], 0, "%s", "");  // no-op 占位
+                names[i] = strdup(nm2);
+            }
+            char nm[128] = {0};
+            int cnt = -1, loose = 0;
+            uint64_t first = 0;
+            if (c.ok && c.vtable) {
+                cnt = scan_instances(c.vtable, &first, &loose, &regions);
+            } else if (c.ok && c.metaobj) {
+                cnt = scan_objects_by_meta(c.metaobj, names[i], &first, &loose, &regions);
+                tot += cnt;
+            }
+            used += snprintf(buf + used, sizeof buf - used,
+                             "%s{\"name\":\"%s\",\"found\":%s,\"count\":%d,\"loose\":%d,"
+                             "\"first\":\"0x%llx\",\"vt\":\"0x%llx\"}",
+                             i ? "," : "", names[i], c.ok && c.vtable ? "true" : "false",
+                             cnt, loose, (unsigned long long)first, (unsigned long long)c.vtable);
+            (void)nm;
+        }
+        used += snprintf(buf + used, sizeof buf - used,
+                         "],\"regions\":%d,\"total\":%d,"
+                         "\"stats\":{\"bytes\":%llu,\"dc\":%llu,\"fast\":%llu,\"named\":%llu,\"cand\":%llu}}",
+                         regions, tot, (unsigned long long)g_dbg_bytes,
+                         (unsigned long long)g_dbg_dcwords, (unsigned long long)g_dbg_fails,
+                         (unsigned long long)g_dbg_cand_name, (unsigned long long)g_dbg_cand);
+        snprintf(data, sizeof data, "%s", buf);
+    } else if (!strcmp(op, "hexscan")) {
+        int reg = 0;
+        int n = scan_hex_keys(&reg);
+        size_t used = 0;
+        used += snprintf(data + used, sizeof data - used > 0 ? sizeof data - used : 0,
+                         "{\"n\":%d,\"regions\":%d,\"bytes\":%llu,\"keys\":[", n, reg,
+                         (unsigned long long)g_hexbytes);
+        for (int i = 0; i < n; i++)
+            used += snprintf(data + used, used < sizeof data ? sizeof data - used : 0,
+                             "%s\"%s\"", i ? "," : "", g_hexkeys[i]);
+        if (used + 2 < sizeof data) { data[used++] = ']'; data[used++] = '}'; data[used] = 0; }
+    } else if (!strcmp(op, "findbytes")) {
+        char hexp[256] = {0};
+        jstr(line, "hex", hexp, sizeof hexp);
+        int win = 1024; double dw = 1024; if (jnum(line, "win", &dw)) win = (int)dw;
+        uint8_t pat[128];
+        int plen = hex2bin(hexp, pat, sizeof pat);
+        int n = find_bytes(pat, plen, win);
+        size_t used = 0;
+        used += snprintf(data, sizeof data, "{\"n\":%d,\"plen\":%d,\"hits\":[", n, plen);
+        for (int i = 0; i < n && used + 2100 < sizeof data; i++) {
+            used += snprintf(data + used, sizeof data - used, "%s{\"addr\":\"0x%llx\",\"hex\":\"",
+                             i ? "," : "", (unsigned long long)g_fb_addr[i]);
+            for (int b = 0; b < win; b++)
+                used += snprintf(data + used, sizeof data - used, "%02x", g_fb_win[i][b]);
+            used += snprintf(data + used, sizeof data - used, "\"}");
+        }
+        used += snprintf(data + used, sizeof data - used, "]}");
+    } else if (!strcmp(op, "read")) {
+        char addrs[32] = {0};
+        jstr(line, "addr", addrs, sizeof addrs);
+        double dlen = 256; jnum(line, "len", &dlen);
+        uint64_t a = strtoull(addrs, NULL, 0);
+        int len = (int)dlen;
+        if (len < 0) len = 0;
+        if (len > 8192) len = 8192;
+        uint8_t *tmp = (uint8_t *)malloc((size_t)len);
+        mach_vm_size_t got = 0;
+        kern_return_t kr = tmp ? mach_vm_read_overwrite(mach_task_self(), a, (mach_vm_size_t)len,
+                                                       (mach_vm_address_t)tmp, &got) : 1;
+        size_t used = 0;
+        used += snprintf(data, sizeof data, "{\"addr\":\"0x%llx\",\"len\":%llu,\"kr\":%d,\"hex\":\"",
+                         (unsigned long long)a, (unsigned long long)got, (int)kr);
+        for (mach_vm_size_t i = 0; kr == 0 && i < got && used + 4 < sizeof data; i++)
+            used += snprintf(data + used, sizeof data - used, "%02x", tmp[i]);
+        if (used + 2 < sizeof data) { data[used++] = '"'; data[used++] = '}'; data[used] = 0; }
+        free(tmp);
+    } else if (!strcmp(op, "qtree")) {
+        double dd = 4; jnum(line, "depth", &dd);
+        uint64_t roots[32];
+        int nr = qt_roots(roots, 32);
+        size_t used = 0;
+        int lines = 0;
+        used += snprintf(data, sizeof data, "{\"roots\":%d,\"tree\":\"", nr);
+        for (int i = 0; i < nr; i++) lines += qt_dump(roots[i], 0, (int)dd, data, (int)sizeof data, (int *)&used);
+        if (used + 20 < sizeof data) used += snprintf(data + used, sizeof data - used, "\",\"lines\":%d}", lines);
+    } else if (!strcmp(op, "nsdump")) {
+        double a = 0; jnum(line, "addr", &a);
+        op_nsdump((uint64_t)a, data, (int)sizeof data);
+    } else if (!strcmp(op, "ivars")) {
+        op_ivars(data, (int)sizeof data);
+    } else if (!strcmp(op, "vtop")) {
+        double dn = 20; jnum(line, "n", &dn);
+        vtop_scan();
+        for (int i = 0; i < g_vtopn; i++)
+            for (int j = i + 1; j < g_vtopn; j++)
+                if (g_vtop[j].n > g_vtop[i].n) { uint64_t t = g_vtop[i].vt; int c = g_vtop[i].n;
+                    g_vtop[i].vt = g_vtop[j].vt; g_vtop[i].n = g_vtop[j].n; g_vtop[j].vt = t; g_vtop[j].n = c; }
+        size_t used = 0;
+        used += snprintf(data, sizeof data, "{\"total\":%d,\"top\":[", g_vtopn);
+        int lim = (int)dn > g_vtopn ? g_vtopn : (int)dn;
+        for (int i = 0; i < lim && used + 200 < sizeof data; i++) {
+            char cls[128];
+            const char *nm2 = vt_class(g_vtop[i].vt, cls, sizeof cls);
+            used += snprintf(data + used, sizeof data - used, "%s{\"vt\":\"0x%llx\",\"n\":%d,\"cls\":\"%s\"}",
+                             i ? "," : "", (unsigned long long)g_vtop[i].vt, g_vtop[i].n, nm2 ? nm2 : "?");
+        }
+        if (used + 4 < sizeof data) { data[used++] = ']'; data[used++] = '}'; data[used] = 0; }
+    } else if (!strcmp(op, "tags")) {
+        region_tags(data, (int)sizeof data);
+    } else if (!strcmp(op, "tree")) {
+        op_tree(data, sizeof data);
+    } else if (!strcmp(op, "key")) {
+        op_key(line, data, sizeof data, &code);
+    } else if (!strcmp(op, "log")) {
+        op_log(data, sizeof data);
+    } else if (!strcmp(op, "send")) {
+        op_send(line, data, sizeof data, &code);
+        ok = (code == 0);
+    } else if (!strcmp(op, "snap")) {
+        __block NSString *path = nil;
+        on_main(^{
+            NSWindow *w = main_win();
+            if (!w) return;
+            [w displayIfNeeded];
+            NSView *v = w.contentView;
+            NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds];
+            [v cacheDisplayInRect:v.bounds toBitmapImageRep:rep];
+            NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"wxagent.png"];
+            [png writeToFile:path atomically:YES];
+        });
+        snprintf(data, sizeof data, "{\"file\":\"%s\"}", path.UTF8String ?: "");
+    } else {
+        ok = 0; code = 7;
+        snprintf(data, sizeof data, "{\"error\":\"unknown op\"}");
+    }
+
+    struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1);
+    int ms = (int)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+    logrow(op, ok, code, ms);
+    snprintf(out, outn, "{\"id\":\"%s\",\"ok\":%s,\"code\":%d,\"data\":%s,\"ms\":%d}\n",
+             id, ok ? "true" : "false", code, data, ms);
+}
+
+// ═══════════════════════════ socket 服务 ═══════════════════════════
+static int g_srv = -1;
+static char g_sockpath[512];
+
+static void *conn_thread(void *arg) {
+    long fd = (long)arg;
+    char line[70000];
+    size_t used = 0;
+    for (;;) {
+        ssize_t r = read((int)fd, line + used, sizeof(line) - used - 1);
+        if (r <= 0) break;
+        used += (size_t)r;
+        line[used] = 0;
+        char *nl;
+        while ((nl = strchr(line, '\n'))) {
+            *nl = 0;
+            if (line[0]) {
+                char out[8192];
+                @autoreleasepool { handle(line, out, sizeof out); }
+                size_t len = strlen(out);
+                ssize_t w = 0;
+                while ((size_t)w < len) {
+                    ssize_t k = write((int)fd, out + w, len - (size_t)w);
+                    if (k <= 0) break;
+                    w += k;
+                }
+            }
+            size_t rest = used - (size_t)(nl + 1 - line);
+            memmove(line, nl + 1, rest);
+            used = rest;
+            line[used] = 0;
+        }
+    }
+    close((int)fd);
+    return NULL;
+}
+
+static void *accept_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        int fd = accept(g_srv, NULL, NULL);
+        if (fd < 0) { if (errno == EINTR) continue; usleep(100 * 1000); continue; }
+        pthread_t th;
+        if (pthread_create(&th, NULL, conn_thread, (void *)(long)fd) == 0) pthread_detach(th);
+        else close(fd);
+    }
+    return NULL;
+}
+
+static int start_socket(void) {
+    NSString *p = [NSTemporaryDirectory() stringByAppendingPathComponent:@"wxagent.sock"];
+    snprintf(g_sockpath, sizeof g_sockpath, "%s", p.UTF8String);
+    unlink(g_sockpath);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un sa = {};
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", g_sockpath);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0) { close(fd); return -1; }
+    chmod(g_sockpath, 0600);
+    listen(fd, 16);
+    g_srv = fd;
+    return 0;
+}
+
+// 旧文件协议（兼容 core.py 的老路径）
+static void *legacy_poller(void *arg) {
+    (void)arg;
+    NSString *dir = NSTemporaryDirectory();
+    NSString *cp = [dir stringByAppendingPathComponent:@"wxsend.cmd"];
+    NSString *op2 = [dir stringByAppendingPathComponent:@"wxsend.out"];
+    for (;;) {
+        @autoreleasepool {
+            if ([[NSFileManager defaultManager] fileExistsAtPath:cp]) {
+                NSString *req = [NSString stringWithContentsOfFile:cp encoding:NSUTF8StringEncoding error:NULL];
+                [[NSFileManager defaultManager] removeItemAtPath:cp error:NULL];
+                NSString *res = @"err:empty";
+                if ([req hasPrefix:@"PING"]) {
+                    res = [NSString stringWithFormat:@"pong pid=%d windows=%lu active=%d",
+                           getpid(), (unsigned long)NSApp.windows.count, (int)NSApp.isActive];
+                } else if (req.length) {
+                    NSRange tab = [req rangeOfString:@"\t"];
+                    if (tab.location != NSNotFound) {
+                        NSString *to = [req substringToIndex:tab.location];
+                        NSString *body = [req substringFromIndex:tab.location + 1];
+                        char tb[32768] = {0};
+                        snprintf(tb, sizeof tb, "%s", body.UTF8String);
+                        char data[512] = {0};
+                        int code = 0;
+                        char js[40000];
+                        snprintf(js, sizeof js, "{\"text\":\"%s\"}", "");
+                        // 直接走发送
+                        __block NSString *r2 = nil;
+                        on_main(^{ r2 = keyboard_send(to, body); });
+                        res = r2 ?: @"err:send";
+                        (void)data; (void)code; (void)tb;
+                    }
+                }
+                [res writeToFile:op2 atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+            }
+        }
+        usleep(200 * 1000);
+    }
+    return NULL;
+}
+
+// ═══════════════════════════ 引导 ═══════════════════════════
+#ifndef WXAGENT_CLI
+static bool is_main_process(void) {
+    NSString *exe = NSBundle.mainBundle.executablePath ?: @"";
+    return [exe hasSuffix:@"/Contents/MacOS/WeChat"] || [exe hasSuffix:@"/Contents/MacOS/WeChat-wxr"];
+}
+
+static void boot(void) {
+    g_live = true;
+    g_task = mach_task_self();
+    // 找 Resources/wechat.dylib 的 image
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (!nm) continue;
+        if (!strstr(nm, "/Resources/wechat.dylib")) continue;
+        const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        g_slide = (uint64_t)slide;
+        snprintf(g_build, sizeof g_build, "%s",
+                 [[[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] description] UTF8String] ?: "?");
+        parse_macho((const uint8_t *)mh, false);
+        for (int k = 0; k < g_nseg; k++) g_seg[k].va += (uint64_t)slide;
+        snapshot();
+        break;
+    }
+    if (start_socket() == 0) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, accept_thread, NULL) == 0) pthread_detach(th);
+    }
+    pthread_t lp;
+    if (pthread_create(&lp, NULL, legacy_poller, NULL) == 0) pthread_detach(lp);
+    fprintf(stderr, "== wxagent: pid=%d sock=%s ready\n", getpid(), g_sockpath);
+}
+
+// 注入幂等保护：同一个进程里被 dlopen 多次时，后注入的副本直接休眠，
+// 避免多个实例抢同一个 socket（实测第 4 次注入会把进程带走）。
+// 需要新版本接管时，用 WXAGENT_TAKEOVER=1 环境变量再 dlopen。
+static bool agent_alive(void) {
+    @autoreleasepool {
+        NSString *p = [NSTemporaryDirectory() stringByAppendingPathComponent:@"wxagent.sock"];
+        if (!p) return false;
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) return false;
+        struct sockaddr_un sa = {0};
+        sa.sun_family = AF_UNIX;
+        snprintf(sa.sun_path, sizeof sa.sun_path, "%s", p.UTF8String);
+        bool alive = false;
+        if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0) {
+            const char *q = "{\"id\":0,\"op\":\"ping\"}\n";
+            write(fd, q, strlen(q));
+            char buf[256] = {0};
+            ssize_t n = read(fd, buf, sizeof buf - 1);
+            alive = n > 0 && strstr(buf, "\"pid\"");
+        }
+        close(fd);
+        return alive;
+    }
+}
+
+__attribute__((constructor)) static void init_agent(void) {
+    if (!is_main_process()) return;
+    if (agent_alive() && !getenv("WXAGENT_TAKEOVER")) return;   // 已有实例：休眠
+    dispatch_async(dispatch_get_main_queue(), ^{ boot(); });
+}
+#else
+// ───── 静态自校验：直接对磁盘上的 thin slice 跑定位算法 ─────
+// 全表枚举：__DATA_CONST.__const 里是连续的 0x30 字节 QMetaObject，
+// 不依赖 superdata/vtable 反推，直接把每个槽位的 stringdata 解出来。
+static bool looks_class(const char *nm) {
+    size_t n = nm ? strlen(nm) : 0;
+    if (n < 3 || n > 120) return false;
+    for (size_t i = 0; i < n; i++) if ((unsigned char)nm[i] < 0x20 || (unsigned char)nm[i] > 0x7e) return false;
+    return strstr(nm, "::") || (nm[0] >= 'A' && nm[0] <= 'Z');
+}
+
+static void dump_meta_table(bool quiet) {
+    int n = 0;
+    fprintf(stderr, "[dbg] rd64(0x94389a8+8)=0x%llx rd64(+16)=0x%llx nsnap=%d\n",
+            (unsigned long long)rd64(0x94389a8 + 8), (unsigned long long)rd64(0x94389a8 + 16), g_nsnap);
+    for (int i = 0; i < g_nseg; i++)
+        fprintf(stderr, "[seg] %-16s va=0x%llx size=0x%llx\n", g_seg[i].name,
+                (unsigned long long)g_seg[i].va, (unsigned long long)g_seg[i].size);
+    for (int i = 0; i < g_nseg; i++) {
+        Seg &s = g_seg[i];
+        if (strcmp(s.name, "__const")) continue;
+        for (uint64_t va = s.va; va + 0x30 <= s.va + s.size; va += 8) {
+            uint64_t sd = rd64(va + 8);
+            if (!sd || !in_img(sd)) continue;
+            // QMetaObject 不强求 0x30 对齐，按 8 步进 + 结构自校验
+            char *nm = (char *)meta_string(sd, 0);
+            if (!nm) continue;
+            if (!looks_class(nm) || rd32(sd + 4) != (uint32_t)strlen(nm)) { free(nm); continue; }
+            uint64_t data = rd64(va + 16);
+            uint32_t mc = (data && in_img(data)) ? rd32(data + 16) : 0;
+            if (quiet) { /* 由调用方过滤 */ }
+            printf("0x%llx\t%s\t%u\n", va, nm, mc);
+            free(nm);
+            n++;
+        }
+    }
+    if (!quiet) fprintf(stderr, "== 共 %d 个 QMetaObject\n", n);
+}
+
+static void dump_methods_from(uint64_t mo);
+
+static void dump_methods(const char *cls) {
+    QtClass c = find_class(cls);
+    if (!c.ok) {
+        // 回落：直接在元数据表里按名字找
+        for (int i = 0; i < g_nseg && !c.ok; i++) {
+            Seg &s = g_seg[i];
+            if (strcmp(s.name, "__const")) continue;
+            for (uint64_t va = s.va; va + 0x30 <= s.va + s.size; va += 0x30) {
+                uint64_t sd = rd64(va + 8);
+                if (!sd || !in_img(sd)) continue;
+                char *nm = (char *)meta_string(sd, 0);
+                if (!nm) continue;
+                bool hit = !strcmp(nm, cls);
+                free(nm);
+                if (hit) { c.metaobj = va; c.ok = true; break; }
+            }
+        }
+    }
+    if (!c.ok) { fprintf(stderr, "找不到类：%s\n", cls); return; }
+    dump_methods_from(c.metaobj);
+}
+
+static void method_types(uint64_t data, uint64_t sdata, uint64_t e, uint32_t argc, char *out, int n) {
+    out[0] = 0;
+    uint32_t poff = rd32(e + 8);
+    if (!poff || !argc) return;
+    uint64_t p = data + (uint64_t)poff * 4;   // params 索引以 uint32 为单位
+    int k = 0;
+    for (uint32_t i = 0; i < argc && k < n - 2; i++) {
+        uint32_t idx = rd32(p + (uint64_t)i * 4);
+        if (!idx) break;
+        char *t = (char *)meta_string(sdata, idx);
+        if (!t) break;
+        k += snprintf(out + k, n - k, "%s%s", i ? "," : "", t);
+        free(t);
+    }
+}
+
+static void dump_methods_from(uint64_t root) {
+    uint64_t mo = root;
+    int base = 0;
+    while (mo) {
+        uint64_t data = rd64(mo + 16);
+        uint32_t count = rd32(data + 16);
+        uint32_t mdoff = rd32(data + 20) * 4;
+        uint64_t sdata = rd64(mo + 8);
+        for (uint32_t i = 0; i < count; i++) {
+            uint64_t e = data + mdoff + (uint64_t)i * 20;
+            const char *nm = meta_string(sdata, rd32(e));
+            int argc2 = (int)rd16p(e + 4);
+            char tys[256];
+            method_types(data, sdata, e, (uint32_t)argc2, tys, sizeof tys);
+            if (nm) { printf("  id=%-3d %s(%s)\n", base + (int)i, nm, tys); free((void *)nm); }
+        }
+        base += (int)count;
+        mo = rd64(mo);            // superdata
+    }
+}
+
+// 静态入口：mmap + 挑 arm64 slice + 解析 + 快照 + 应用 chained fixups
+static int open_thin_static(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { perror("open"); return -1; }
+    off_t sz = lseek(fd, 0, SEEK_END); lseek(fd, 0, SEEK_SET);
+    g_filelen = (uint64_t)sz;
+    g_file = (uint8_t *)mmap(NULL, (size_t)sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (g_file == MAP_FAILED) { perror("mmap"); return -1; }
+    uint32_t magic = *(uint32_t *)g_file;
+    if (magic == 0xbebafeca || magic == 0xcafebabe) {
+        uint32_t n = __builtin_bswap32(*(uint32_t *)(g_file + 4));
+        uint64_t best_off = 0, best_len = 0;
+        for (uint32_t i = 0; i < n && i < 8; i++) {
+            uint8_t *a = g_file + 8 + i * 20;
+            uint32_t cpu = __builtin_bswap32(*(uint32_t *)a);
+            uint32_t off = __builtin_bswap32(*(uint32_t *)(a + 8));
+            uint32_t len = __builtin_bswap32(*(uint32_t *)(a + 12));
+            if (cpu == 0x0100000c && (uint64_t)off + len <= g_filelen) { best_off = off; best_len = len; break; }
+        }
+        if (!best_len) { fprintf(stderr, "fat: no arm64 slice\n"); return -1; }
+        fprintf(stderr, "fat: arm64 slice off=0x%llx size=0x%llx\n",
+                (unsigned long long)best_off, (unsigned long long)best_len);
+        g_file += best_off;
+        g_filelen = best_len;
+    }
+    parse_macho(g_file, true);
+    snapshot();
+    apply_fixups();
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 3 && !strcmp(argv[2], "table")) {
+        if (open_thin_static(argv[1])) return 2;
+        dump_meta_table(false);
+        return 0;
+    }
+    if (argc >= 4 && !strcmp(argv[2], "findmethods")) {
+        if (open_thin_static(argv[1])) return 2;
+        const char *needle = argv[3];
+        const char *cfilter = (argc >= 5) ? argv[4] : NULL;
+        for (int si = 0; si < g_nseg; si++) {
+            Seg &sg = g_seg[si];
+            if (strcmp(sg.name, "__const")) continue;
+            for (uint64_t va = sg.va; va + 0x30 <= sg.va + sg.size; va += 8) {
+                uint64_t sd = rd64(va + 8);
+                if (!sd || !in_img(sd)) continue;
+                char *nm = (char *)meta_string(sd, 0);
+                if (!nm) continue;
+                if (!looks_class(nm) || rd32(sd + 4) != (uint32_t)strlen(nm)) { free(nm); continue; }
+                if (cfilter && !strstr(nm, cfilter)) { free(nm); continue; }
+                // 遍历该类（含基类）的方法，命中 needle 就打印
+                uint64_t mo = va;
+                int base = 0;
+                while (mo) {
+                    uint64_t data = rd64(mo + 16);
+                    uint32_t count = rd32(data + 16);
+                    uint32_t mdoff = rd32(data + 20) * 4;
+                    uint64_t sdata = rd64(mo + 8);
+                    if (count > 4000 || !data || !in_img(data)) break;
+                    for (uint32_t i = 0; i < count; i++) {
+                        uint64_t e = data + mdoff + (uint64_t)i * 20;
+                        char *mn = (char *)meta_string(sdata, rd32(e));
+                        if (!mn) continue;
+                        if (strcasestr(mn, needle))
+                            printf("%s\t%d\t%s\targc=%u\n", nm, base + (int)i, mn, rd32(e + 4));
+                        free(mn);
+                    }
+                    base += (int)count;
+                    mo = rd64(mo);
+                }
+                free(nm);
+            }
+        }
+        return 0;
+    }
+    if (argc >= 4 && !strcmp(argv[2], "vt")) {
+        if (open_thin_static(argv[1])) return 2;
+        // 先按名字找到 metaobject，再在只读段里找"vtable[0]==0 且 vtable[2] 解出该 metaobject"的槽
+        uint64_t mo = 0;
+        for (int si = 0; si < g_nseg && !mo; si++) {
+            Seg &sg = g_seg[si];
+            if (strcmp(sg.name, "__const")) continue;
+            for (uint64_t va = sg.va; va + 0x30 <= sg.va + sg.size; va += 8) {
+                uint64_t sd = rd64(va + 8);
+                if (!sd || !in_img(sd)) continue;
+                char *nm = (char *)meta_string(sd, 0);
+                if (!nm) continue;
+                bool hit = !strcmp(nm, argv[3]);
+                free(nm);
+                if (hit) { mo = va; break; }
+            }
+        }
+        if (!mo) { fprintf(stderr, "找不到类 %s\n", argv[3]); return 3; }
+        for (int si = 0; si < g_nseg; si++) {
+            Seg &sg = g_seg[si];
+            if (!strcmp(sg.name, "__TEXT") || !strcmp(sg.name, "__text") || !strcmp(sg.name, "__LINKEDIT")) continue;
+            for (uint64_t va = sg.va; va + 0x70 <= sg.va + sg.size; va += 8) {
+                if (rd64(va) != 0) continue;                 // offset-to-top
+                uint64_t ti = rd64(va + 8);                  // typeinfo：必须指向 __TEXT
+                if (!ti || !in_text(ti)) continue;
+                for (int i = 2; i <= 6; i++) {
+                    uint64_t fn = rd64(va + (uint64_t)i * 8);
+                    if (!fn || !in_img(fn)) continue;
+                    if (decode_adrp(fn) == mo) {
+                        printf("%s\tmo=0x%llx\tvt=0x%llx\tmo_idx=%d\tmeta_fn=0x%llx\n",
+                               argv[3], (unsigned long long)mo, (unsigned long long)va, i,
+                               (unsigned long long)fn);
+                        return 0;
+                    }
+                }
+            }
+        }
+        printf("%s\tmo=0x%llx\tvt=NOT_FOUND\n", argv[3], (unsigned long long)mo);
+        return 4;
+    }
+    if (argc >= 4 && !strcmp(argv[2], "methods")) {
+        if (open_thin_static(argv[1])) return 2;
+        printf("类 %s：\n", argv[3]);
+        dump_methods(argv[3]);
+        return 0;
+    }
+    if (argc < 2) { fprintf(stderr, "用法: wxprobe <thin-arm64-dylib> [methods <ClassName>]\n"); return 2; }
+    int fd = open(argv[1], O_RDONLY);
+    if (fd < 0) { perror("open"); return 2; }
+    off_t sz = lseek(fd, 0, SEEK_END);
+    lseek(fd, 0, SEEK_SET);
+    g_filelen = (uint64_t)sz;
+    g_file = (uint8_t *)mmap(NULL, (size_t)sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (g_file == MAP_FAILED) { perror("mmap"); return 2; }
+    {   // fat 包：挑 arm64 slice（微信的 wechat.dylib 是 x86_64+arm64）
+        uint32_t magic = *(uint32_t *)g_file;
+        if (magic == 0xbebafeca || magic == 0xcafebabe) {
+            uint32_t n = __builtin_bswap32(*(uint32_t *)(g_file + 4));
+            uint64_t best_off = 0, best_len = 0;
+            for (uint32_t i = 0; i < n && i < 8; i++) {
+                uint8_t *a = g_file + 8 + i * 20;
+                uint32_t cpu = __builtin_bswap32(*(uint32_t *)a);
+                uint32_t off = __builtin_bswap32(*(uint32_t *)(a + 8));
+                uint32_t len = __builtin_bswap32(*(uint32_t *)(a + 12));
+                if (cpu == 0x0100000c && off + len <= g_filelen) { best_off = off; best_len = len; break; }
+            }
+            if (!best_len) { fprintf(stderr, "fat: no arm64 slice\n"); return 3; }
+            printf("fat: arm64 slice off=0x%llx size=0x%llx\n",
+                   (unsigned long long)best_off, (unsigned long long)best_len);
+            g_file += best_off;
+            g_filelen = best_len;
+        }
+    }
+    parse_macho(g_file, true);
+    snapshot();
+    apply_fixups();
+    printf("segments=%d  snapshots=%d\n", g_nseg, g_nsnap);
+    for (int i = 0; i < g_nseg; i++)
+        printf("  %-14s va=0x%llx size=0x%llx off=0x%llx %s\n", g_seg[i].name,
+               (unsigned long long)g_seg[i].va, (unsigned long long)g_seg[i].size,
+               (unsigned long long)g_seg[i].off, g_seg[i].is_text ? "[text]" : "");
+    const char *targets[] = {"mmui::ChatInputView", "mmui::ChatInputField", NULL};
+    int bad = 0;
+    for (int t = 0; targets[t]; t++) {
+        QtClass c = find_class(targets[t]);
+        if (!c.ok) { printf("[FAIL] %s: metaobject/vtable not found\n", targets[t]); bad = 1; continue; }
+        char nm[160] = {0};
+        class_name_of(c.metaobj, nm, sizeof nm);
+        printf("[ OK ] %s\n", nm);
+        printf("       metaobject=0x%llx vtable=0x%llx metaobj_idx=%d qt_metacall=0x%llx\n",
+               (unsigned long long)c.metaobj, (unsigned long long)c.vtable,
+               c.mo_idx, (unsigned long long)c.qt_metacall);
+        const char *methods[] = {"Send", "OnSend", "InsertMessage", "setPlainText", NULL};
+        for (int m = 0; methods[m]; m++) {
+            int id = find_method(c.metaobj, methods[m]);
+            if (id >= 0) printf("       method %-14s id=%d argc=%d\n", methods[m], id, method_argc(c.metaobj, methods[m]));
+            else if (m < 3) printf("       method %-14s (not in this class chain)\n", methods[m]);
+        }
+    }
+    if (!bad) {
+        SendChainInfo sc = resolve_send_chain();
+        printf("[ OK ] SendChain\n");
+        printf("       qt_static_metacall=0x%llx send_id=%d send_case=0x%llx send_impl=0x%llx send_builder=0x%llx\n",
+               (unsigned long long)sc.qt_static_metacall, sc.send_id,
+               (unsigned long long)sc.send_case, (unsigned long long)sc.send_impl,
+               (unsigned long long)sc.send_builder);
+    }
+    (void)bad;
+    return bad;
+}
+#endif

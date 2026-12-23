@@ -94,6 +94,73 @@ def me():
     return account().rsplit("_", 1)[0]
 
 
+_contacts = {"ts": 0.0, "v": []}
+
+
+def contacts(limit: int = 20000, refresh: bool = False):
+    """联系人 / 群 / 公众号。
+
+    4.2 的 contact 表列很多且随版本变，所以列名从 sqlite_master 的建表语句里取，
+    只挑我们认识的，缺列不报错。结果缓存 120s。
+    """
+    if not refresh and time.time() - _contacts["ts"] < 120 and _contacts["v"]:
+        return _contacts["v"]
+    acct = account()
+    db = wx.dbdir(acct) / "contact/contact.db"
+    snap = wx.snapshot([db])
+    path = snap / "contact.db"
+    key = wx.my_key(acct)
+    ddl = wx.q(path, "select sql from sqlite_master where name='contact'", key)
+    cols = []
+    if ddl and ddl[0][0]:
+        cols = re.findall(r"(?:\(|,)\s*([a-z_][a-z0-9_]*)\s+(?:INTEGER|TEXT|BLOB|REAL|NUMERIC)",
+                          ddl[0][0], re.I)
+    want = [c for c in ("username", "remark", "nick_name", "alias", "local_type") if c in cols]
+    if "username" not in want:
+        want = ["username"]
+    rows = wx.q(path, f"select {','.join(want)} from contact "
+                      f"where username is not null and username != '' limit {int(limit)}", key)
+    out = []
+    for row in rows:
+        d = dict(zip(want, row))
+        u = d.get("username") or ""
+        if not u:
+            continue
+        name = d.get("remark") or d.get("nick_name") or d.get("alias") or u
+        if u.endswith("@chatroom"):
+            kind = "group"
+        elif u.startswith("gh_"):
+            kind = "official"
+        elif u == "filehelper":
+            kind = "filehelper"
+        else:
+            kind = "person"
+        out.append({"username": u, "name": name,
+                    "remark": d.get("remark") or "", "nick": d.get("nick_name") or "",
+                    "alias": d.get("alias") or "", "kind": kind,
+                    "local_type": int(d.get("local_type") or 0)})
+    out.sort(key=lambda c: (c["kind"] != "person", c["name"]))
+    _contacts.update(ts=time.time(), v=out)
+    return out
+
+
+def session_rows():
+    """SessionTable 的轻量读法：只给流式推送用，不带名字和表名解析。"""
+    acct = account()
+    db = wx.dbdir(acct) / "session/session.db"
+    snap = wx.snapshot([db, pathlib.Path(str(db) + "-wal"), pathlib.Path(str(db) + "-shm")])
+    rows = wx.q(snap / "session.db",
+                "select username,last_timestamp,unread_count,summary from SessionTable",
+                wx.my_key(acct))
+    out = []
+    for u, ts, un, summary in rows:
+        if not u:
+            continue
+        out.append({"username": u, "last_ts": int(ts or 0), "unread": int(un or 0),
+                    "summary": summary or ""})
+    return out
+
+
 def label(lt):
     base = int(lt or 0) & 0xFFFFFFFF
     return TYPE_TAG.get(base, f"type{base}")
@@ -137,12 +204,39 @@ def chat_list():
     return out
 
 
-def messages(username, limit=60, before_ts=None, after_ts=None):
+def resolve(s: str) -> str:
+    """把「备注名 / 群名 / 微信号 / wxid」都归一到 username。
+
+    发送侧用名字（Qt 界面按显示名匹配），读消息侧必须用 username
+    （消息表是 Msg_<md5(username)>）。这里只做读侧的归一。
+    """
+    s = (s or "").strip()
+    if not s:
+        return ""
+    if table_of(s):
+        return s
+    for u, n in names().items():
+        if n and n == s:
+            return u
+    try:
+        for c in contacts():
+            if s in (c.get("name"), c.get("alias"), c.get("remark"), c.get("nick")):
+                if table_of(c["username"]):
+                    return c["username"]
+    except (Exception, SystemExit):         # noqa: BLE001  联系人读不了就按原名试
+        pass
+    return s
+
+
+def messages(username, limit=60, before_ts=None, after_ts=None, before_id=None):
+    username = resolve(username)
     t = table_of(username)
     if not t:
         return []
     key = _key()
     where = []
+    if before_id:
+        where.append(f"local_id < {int(before_id)}")
     if before_ts:
         where.append(f"create_time < {int(before_ts)}")
     if after_ts:
@@ -278,13 +372,52 @@ def ax_status():
             "msg": ping or "注入通道没有响应"}
 
 
+def _verify_receipt(display, text, timeout=6.0):
+    """发完在 DB 里找这条消息：True 已落库 / False 超时没看到 / None 查不了（无密钥等）。
+
+    只看「我」发的最后几条；用前 40 字比对，避免被 xmlish 正文影响。
+    """
+    try:
+        nm = names()
+        uname = next((u for u, n in nm.items() if n == display), display)
+        head = text.strip()[:40]
+        if not head:
+            return None
+        end = time.time() + timeout
+        while time.time() < end:
+            for m in messages(uname, limit=5):
+                if m.get("mine") and head in (m.get("text") or ""):
+                    return True
+            time.sleep(0.6)
+        return False
+    except Exception:
+        return None
+
+
 def send(username, text, dry=False):
-    """发消息：只走进程内注入（不需要任何系统授权）。"""
+    """发消息：agent（AF_UNIX + Qt 槽调用）优先，回落旧文件队列。
+
+    旧路径（wxsend.cmd/out）依赖 WxAgent 的文件轮询，无断言也无错误码；
+    新路径见 docs/SEND_DESIGN.md，能区分「没定位到输入框」和「槽调用失败」。
+    """
+    if dry:                                   # dry 不该碰数据库：未配置也要能自检
+        return {"ok": True, "target": username, "code": 0, "out": "[dry]", "err": "", "via": "dry"}
     nm = names()
     target = nm.get(username) or username
-    if dry:
-        return {"ok": True, "target": target, "code": 0, "out": "[dry]", "err": "", "via": "dry"}
+    agent_err = ""
+    try:
+        from . import agent as A
+        if A.available():
+            d = A.send(target, text, switch_chat=bool(username))
+            receipt = _verify_receipt(target, text)
+            return {"ok": True, "target": target, "code": 0, "out": d, "err": "",
+                    "via": "agent", "receipt": receipt}
+    except Exception as e:                       # agent 半路挂了就回落，别丢弃请求
+        agent_err = str(e)
     inline = _inline_send(target, text)
     ok = inline.startswith("ok")
-    return {"ok": ok, "target": target, "code": 0 if ok else 5,
-            "out": inline if ok else "", "err": "" if ok else inline, "via": "inline"}
+    out = {"ok": ok, "target": target, "code": 0 if ok else 5,
+           "out": inline if ok else "", "err": "" if ok else inline, "via": "inline"}
+    if agent_err:
+        out["agent_err"] = agent_err
+    return out

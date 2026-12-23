@@ -317,7 +317,12 @@ ctypes.CDLL("/opt/homebrew/lib/libzstd.1.dylib")   # 见 zstdlib.py
 | `wxdigest.py` | 按"我参与过"生成日报 |
 | `assistant/` | 本地 Web 助手（会话列表/消息流/总结/建议/自动回复引擎） |
 
-失败路线的源码保留：`scan_keys.c`、`memgrep.c`、`keytest.c`、`dumpregion.c`、`bp.c`、`ptest.c`、`ptry.c`、`wxhook.c`、`wxsend.m`、`wxagent.m`。
+发送侧（4.2 起）：`wxagent.mm`（进程内 agent：定位 `mmui::ChatInputView` 并调 `Send` 槽）、
+`wxagent.entitlements` + `agent-install.sh` + `agent-run.sh`（复制/重签/注入）。
+分析见 `SEND_ANALYSIS.md`，协议与部署见 `SEND_DESIGN.md`。
+
+失败路线的源码保留：`scan_keys.c`、`memgrep.c`（4.0.x 扫内存找 raw key）、
+`experiments/send/wxsend.m`（文件队列 + AppKit 事件投递）。
 
 ---
 

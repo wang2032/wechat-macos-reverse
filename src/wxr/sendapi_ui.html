@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>wxr · 微信收发服务</title>
+<style>
+  :root{--bg:#0f1115;--panel:#171a21;--line:#262b36;--fg:#e6e9ef;--dim:#8b93a3;
+        --ok:#3ddc97;--warn:#f2c14e;--err:#ff6b6b;--acc:#5b9dff}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,"PingFang SC",Menlo,monospace}
+  header{display:flex;gap:14px;align-items:center;padding:12px 18px;border-bottom:1px solid var(--line);
+         position:sticky;top:0;background:var(--bg);z-index:5}
+  h1{font-size:15px;margin:0;font-weight:600}
+  .pill{font-size:12px;padding:2px 8px;border-radius:99px;border:1px solid var(--line);color:var(--dim)}
+  .dot{width:8px;height:8px;border-radius:99px;display:inline-block;margin-right:6px;background:var(--dim)}
+  .dot.ok{background:var(--ok)}.dot.err{background:var(--err)}.dot.warn{background:var(--warn)}
+  main{display:grid;grid-template-columns:320px 1fr 320px;gap:14px;padding:14px;align-items:start}
+  @media(max-width:1100px){main{grid-template-columns:1fr}}
+  section{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+  section>h2{margin:0;padding:9px 12px;font-size:12px;letter-spacing:.06em;color:var(--dim);
+             text-transform:uppercase;border-bottom:1px solid var(--line);display:flex;justify-content:space-between}
+  .body{padding:10px 12px}
+  textarea,input,button,select{font:inherit;color:var(--fg);background:#11141a;border:1px solid var(--line);
+        border-radius:7px;padding:7px 9px;outline:none;width:100%}
+  textarea{resize:vertical;min-height:88px}
+  button{cursor:pointer;background:#1e2430;width:auto}
+  button.primary{background:var(--acc);border-color:var(--acc);color:#08101f;font-weight:600}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .row{display:flex;gap:8px;align-items:center;margin-top:8px}
+  .row>*{flex:0 0 auto}
+  .row .grow{flex:1 1 auto}
+  pre{margin:8px 0 0;padding:8px;background:#0c0e13;border:1px solid var(--line);border-radius:7px;
+      font-size:12px;white-space:pre-wrap;word-break:break-all;max-height:150px;overflow:auto}
+  ul{list-style:none;margin:0;padding:0;max-height:44vh;overflow:auto}
+  li{padding:6px 4px;border-bottom:1px solid #1d222c;font-size:13px;cursor:pointer;display:flex;gap:8px}
+  li:hover{background:#1b2029}
+  li .who{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  li .tag{color:var(--dim);font-size:11px}
+  #stream{max-height:52vh;overflow:auto;font-size:13px}
+  .ev{padding:6px 0;border-bottom:1px solid #1d222c}
+  .ev .h{color:var(--dim);font-size:11px}
+  .ev .t{white-space:pre-wrap;word-break:break-word}
+  .me .h{color:var(--acc)}
+  .empty{color:var(--dim);font-size:12px;padding:6px 2px}
+  code{color:var(--warn);font-size:12px}
+</style>
+<header>
+  <h1>wxr · 收发服务</h1>
+  <span class="pill"><span id="d1" class="dot"></span><span id="agent">agent 探测中…</span></span>
+  <span class="pill"><span id="d2" class="dot"></span><span id="keystate">密钥探测中…</span></span>
+  <span class="pill" id="sock">—</span>
+  <span class="grow" style="flex:1"></span>
+  <span class="pill"><a href="/health" style="color:inherit;text-decoration:none">/health</a></span>
+</header>
+
+<main>
+  <div>
+    <section>
+      <h2>发送 <span id="via" class="tag"></span></h2>
+      <div class="body">
+        <input id="chat" placeholder="会话名（备注/群名，或 wxid）">
+        <textarea id="text" placeholder="正文；⌘↵ 发送"></textarea>
+        <div class="row">
+          <label class="tag"><input type="checkbox" id="dry" style="width:auto"> dry</label>
+          <select id="action" style="width:auto">
+            <option value="">action 自动</option>
+            <option value="0">0</option><option value="1">1</option>
+            <option value="2">2</option><option value="3">3</option>
+          </select>
+          <button class="primary" id="send">发送</button>
+        </div>
+        <pre id="out">—</pre>
+      </div>
+    </section>
+    <section style="margin-top:14px">
+      <h2>会话 <button id="reloadChats">刷新</button></h2>
+      <div class="body"><ul id="chats"><li class="empty">—</li></ul></div>
+    </section>
+  </div>
+
+  <div>
+    <section>
+      <h2>实时消息 <span><span id="live" class="tag">未连接</span></span></h2>
+      <div class="body">
+        <div class="row">
+          <input id="filter" class="grow" placeholder="只看某个会话（留空=全部）">
+          <button id="reconnect">重连</button>
+          <button id="clear">清屏</button>
+        </div>
+        <div id="stream"><div class="empty">等待连接…</div></div>
+      </div>
+    </section>
+    <section style="margin-top:14px">
+      <h2>agent 日志</h2>
+      <div class="body"><pre id="log" style="max-height:150px">—</pre></div>
+    </section>
+  </div>
+
+  <div>
+    <section>
+      <h2>联系人 <span id="ccount" class="tag"></span></h2>
+      <div class="body">
+        <input id="q" placeholder="搜索名字 / wxid / 微信号">
+        <div class="row">
+          <select id="kind" style="width:auto">
+            <option value="">全部</option><option value="person">好友</option>
+            <option value="group">群</option><option value="official">公众号</option>
+          </select>
+          <button id="reloadContacts">刷新</button>
+        </div>
+        <ul id="contacts" style="margin-top:8px"><li class="empty">—</li></ul>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+const token = new URLSearchParams(location.search).get("token") || "";
+const withToken = (u) => (token ? u + (u.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(token) : u);
+
+function setDot(el, cls) { el.className = "dot " + cls; }
+
+async function health() {
+  try {
+    const r = await fetch(withToken("/health"));
+    const d = await r.json();
+    const a = d.agent || {};
+    const ok = d.ok && a.object_ready !== false;
+    setDot($("#d1"), ok ? "ok" : (d.ok ? "warn" : "err"));
+    $("#agent").textContent = d.ok
+      ? `agent pid ${a.pid ?? "?"} · 微信 ${a.version ?? "?"} · 输入框${a.object_ready ? "已定位" : "未定位"}`
+      : (d.agent && d.agent.error ? "agent 没在跑" : "agent 异常");
+    $("#sock").textContent = d.sock || "";
+  } catch (e) {
+    setDot($("#d1"), "err"); $("#agent").textContent = "服务不可达";
+  }
+}
+
+async function chats() {
+  const r = await fetch(withToken("/api/chats?limit=120"));
+  const d = await r.json();
+  setDot($("#d2"), d.ok ? "ok" : "err");
+  $("#keystate").textContent = d.ok ? `密钥可用 · ${d.chats.length} 个会话` : "密钥不可用（读消息受限）";
+  const ul = $("#chats");
+  if (!d.ok) { ul.innerHTML = `<li class="empty">${esc(d.error)}</li>`; return; }
+  ul.innerHTML = d.chats.map((c) =>
+    `<li data-chat="${esc(c.name)}"><span class="who">${esc(c.name)}</span>
+     <span class="tag">${esc(c.kind || "")} ${c.count || 0}</span></li>`).join("") || `<li class="empty">无会话</li>`;
+}
+
+let contactsAll = [];
+async function contacts() {
+  const q = encodeURIComponent($("#q").value.trim());
+  const kind = encodeURIComponent($("#kind").value);
+  const r = await fetch(withToken(`/api/contacts?q=${q}&kind=${kind}&limit=300`));
+  const d = await r.json();
+  if (!d.ok) { $("#contacts").innerHTML = `<li class="empty">${esc(d.error)}</li>`; $("#ccount").textContent = ""; return; }
+  contactsAll = d.contacts;
+  $("#ccount").textContent = d.count + " 条";
+  $("#contacts").innerHTML = d.contacts.map((c) =>
+    `<li data-chat="${esc(c.name)}"><span class="who">${esc(c.name)}</span>
+     <span class="tag">${esc(c.kind)}</span></li>`).join("") || `<li class="empty">没有匹配</li>`;
+}
+
+async function send() {
+  const body = { chat: $("#chat").value.trim(), text: $("#text").value, dry: $("#dry").checked };
+  const act = $("#action").value;
+  if (act !== "") body.action = Number(act);
+  $("#send").disabled = true;
+  try {
+    const r = await fetch(withToken("/api/send"), {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    const d = await r.json();
+    $("#out").textContent = `HTTP ${r.status}\n` + JSON.stringify(d, null, 2);
+    $("#via").textContent = d.ok ? (d.via || "") : "";
+  } catch (e) {
+    $("#out").textContent = String(e);
+  } finally { $("#send").disabled = false; }
+}
+
+async function log() {
+  try {
+    const r = await fetch(withToken("/api/log"));
+    const d = await r.json();
+    $("#log").textContent = d.ok ? (d.lines || d.log || JSON.stringify(d, null, 2)) : d.error;
+  } catch (e) { $("#log").textContent = String(e); }
+}
+
+// ── SSE ─────────────────────────────────────────────
+let es = null;
+function connect() {
+  if (es) { es.close(); es = null; }
+  $("#live").textContent = "连接中…";
+  es = new EventSource(withToken("/api/events?seconds=86400"));
+  es.onopen = () => { $("#live").textContent = "已连接"; };
+  es.onerror = () => { $("#live").textContent = "断开（自动重连）"; };
+  es.onmessage = (ev) => {
+    let d; try { d = JSON.parse(ev.data); } catch { return; }
+    if (d.type === "hello") { push("hello", `连上了，${d.chats} 个会话`); return; }
+    if (d.type === "error") { push("error", d.error); return; }
+    if (d.type === "activity") { push("activity", `${d.name || d.chat} · ${d.summary || ""}`, d.chat); return; }
+    if (d.type === "backfill") {
+      (d.messages || []).forEach((m) => pushMsg(d.name || d.chat, m, d.chat, true));
+      return;
+    }
+    if (d.type === "message") { pushMsg(d.name || d.chat, d, d.chat); return; }
+  };
+}
+function want(chat) {
+  const f = $("#filter").value.trim();
+  return !f || chat === f || (chat || "").includes(f);
+}
+function push(kind, text, chat) {
+  if (chat && !want(chat)) return;
+  const el = document.createElement("div");
+  el.className = "ev";
+  el.innerHTML = `<div class="h">${esc(kind)} ${esc(chat || "")}</div><div class="t">${esc(text)}</div>`;
+  append(el);
+}
+function pushMsg(chat, m, key, backfill) {
+  if (!want(key || chat)) return;
+  const el = document.createElement("div");
+  el.className = "ev" + (m.mine ? " me" : "");
+  const t = new Date((m.ts || 0) * 1000).toLocaleTimeString();
+  el.innerHTML = `<div class="h">${esc(t)} · ${esc(chat)} · ${esc(m.from || "")} · ${esc(m.kind || m.type || "")}${backfill ? " · 回放" : ""}</div>
+                  <div class="t">${esc(m.text || "")}</div>`;
+  append(el, true);
+}
+function append(el, bottom) {
+  const s = $("#stream");
+  if (s.querySelector(".empty")) s.innerHTML = "";
+  s.appendChild(el);
+  if (bottom) s.scrollTop = s.scrollHeight;
+}
+
+// ── 交互 ─────────────────────────────────────────────
+$("#send").onclick = send;
+$("#text").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(); }
+});
+$("#reconnect").onclick = connect;
+$("#clear").onclick = () => { $("#stream").innerHTML = `<div class="empty">—</div>`; };
+$("#reloadChats").onclick = () => { chats(); };
+$("#reloadContacts").onclick = () => { contacts(); };
+$("#q").addEventListener("input", (() => { let t; return () => { clearTimeout(t); t = setTimeout(contacts, 250); }; })());
+$("#kind").onchange = contacts;
+document.addEventListener("click", (e) => {
+  const li = e.target.closest("li[data-chat]");
+  if (!li) return;
+  $("#chat").value = li.dataset.chat;
+  $("#filter").value = li.dataset.chat;
+});
+
+health(); chats(); contacts(); log(); connect();
+setInterval(health, 20000);
+setInterval(log, 8000);
+</script>
+</html>
