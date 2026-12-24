@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="wxr-api" content="/api/send,/api/events,/api/webhook,/api/rawcgi">
+  <title>wxr · 微信收发服务</title>
+  <link rel="stylesheet" href="/styles/tokens.css">
+  <link rel="stylesheet" href="/styles/main.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-logo" aria-hidden="true">WX</span>
+        <div class="brand-meta">
+          <div class="brand-title">wxr · 收发服务</div>
+          <div class="brand-sub">WeChat macOS 4.2 · API &amp; Realtime Console</div>
+        </div>
+      </div>
+
+      <nav class="mode-tabs" role="tablist" aria-label="工作区切换">
+        <button class="tab-btn active" data-tab="explorer" role="tab" aria-selected="true">
+          <span>API 工作台</span>
+          <kbd>⌘1</kbd>
+        </button>
+        <button class="tab-btn" data-tab="console" role="tab" aria-selected="false">
+          <span>收发与实时流</span>
+          <kbd>⌘2</kbd>
+        </button>
+        <button class="tab-btn" data-tab="guide" role="tab" aria-selected="false">
+          <span>规范与签名</span>
+          <kbd>⌘3</kbd>
+        </button>
+      </nav>
+
+      <div class="topbar-right">
+        <div class="status-pill" id="pill-agent" title="点击刷新引擎状态">
+          <span class="dot" id="dot-agent"></span>
+          <span id="txt-agent">探测 wxagent…</span>
+        </div>
+        <div class="status-pill" id="pill-sync" title="实时消息队列状态">
+          <span class="dot" id="dot-sync"></span>
+          <span id="txt-sync">sync —</span>
+        </div>
+        <button class="icon-btn" id="btn-token" title="配置访问 Token (X-WXR-Token)">
+          <span id="txt-token-badge">Token</span>
+        </button>
+        <button class="icon-btn" id="btn-theme" title="切换深色 / 浅色主题">◑</button>
+      </div>
+    </header>
+
+    <main id="workspace" class="workspace"></main>
+  </div>
+
+  <div id="token-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="token-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="token-modal-title">访问鉴权配置</h3>
+        <button class="icon-btn" id="btn-token-close" aria-label="关闭">✕</button>
+      </div>
+      <p class="modal-desc">
+        若启动 <code>wxr sendapi</code> 时设置了 <code>--token</code> 或 <code>WXR_TOKEN</code>，请在此填写匹配的令牌。客户端会自动附加 <code>X-WXR-Token</code> 请求头（SSE 使用 <code>?token=</code>）。
+      </p>
+      <label class="field-label" for="input-token">Access Token</label>
+      <input id="input-token" class="input" type="password" placeholder="留空表示无鉴权">
+      <div class="modal-actions">
+        <button class="btn ghost" id="btn-token-clear">清空</button>
+        <button class="btn primary" id="btn-token-save">保存并刷新状态</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

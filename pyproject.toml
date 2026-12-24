@@ -32,8 +32,13 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "wxr.web" = ["ui.html"]
-"wxr" = ["sendapi_ui.html"]
-"wxr" = ["templates/*.md"]
+"wxr" = [
+  "sendapi_ui/*.html",
+  "sendapi_ui/styles/*.css",
+  "sendapi_ui/js/*.js",
+  "sendapi_ui.html",
+  "templates/*.md",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

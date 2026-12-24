@@ -251,6 +251,7 @@ class SendApiCase(unittest.TestCase):
             html = r.read().decode()
         self.assertIn("wxr · 收发", html)
         self.assertIn("/api/send", html)
+        self.assertIn("/js/app.js", html)
 
 
 if __name__ == "__main__":
@@ -705,6 +706,19 @@ class ProjectDecouplingCase(unittest.TestCase):
             with _u.urlopen(req, timeout=5) as ro:
                 self.assertEqual(ro.status, 204)
                 self.assertEqual(ro.headers.get("Access-Control-Allow-Origin"), "*")
+            with _u.urlopen(f"http://127.0.0.1:{p1}/styles/main.css", timeout=5) as rc:
+                self.assertEqual(rc.status, 200)
+                self.assertIn("text/css", rc.headers.get("Content-Type", ""))
+            with _u.urlopen(f"http://127.0.0.1:{p1}/js/catalog.js", timeout=5) as rj:
+                self.assertEqual(rj.status, 200)
+                self.assertIn("javascript", rj.headers.get("Content-Type", ""))
+                js_body = rj.read().decode()
+                self.assertIn("/api/rawcgi", js_body)
+                self.assertIn("/api/webhook", js_body)
+            with self.assertRaises(_u.HTTPError) as ctx:
+                _u.urlopen(f"http://127.0.0.1:{p1}/styles/../../cli.py", timeout=5)
+            self.assertEqual(ctx.exception.code, 404)
+            ctx.exception.close()
         finally:
             sendapi.CORS_ORIGIN = old_cors
             s1.shutdown()

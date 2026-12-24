@@ -115,7 +115,7 @@ make agent-run
 
 | 端口 / 端点 | 启动命令 | 用途说明 | 独立端口 / UI / 联调配置 |
 |---|---|---|---|
-| **`127.0.0.1:8779`** | `./wxr sendapi`（或 `make serve-send`） | **项目 A · 收发与协议服务**：控制台 `sendapi_ui.html`、发消息、好友/群/朋友圈/RawCGI、实时 SSE `/api/events`、Webhook | `--port` / `WXR_SENDAPI_PORT` / `SEND_PORT=`；`--ui` / `WXR_SENDAPI_UI`；`--cors` / `WXR_CORS=1` |
+| **`127.0.0.1:8779`** | `./wxr sendapi`（或 `make serve-send`） | **项目 A · 收发与协议服务**：标准模块化控制台 `sendapi_ui/`（Scalar + Hoppscotch 三栏 API 工作台 + 实时流 + Webhook）、发消息、好友/群/朋友圈/RawCGI | `--port` / `WXR_SENDAPI_PORT` / `SEND_PORT=`；`--ui` / `WXR_SENDAPI_UI`；`--cors` / `WXR_CORS=1` |
 | **`127.0.0.1:8777`** | `./wxr web`（或 `make serve-web`） | **项目 B · 历史助手 Web 服务**：三栏界面 `web/ui.html`、历史浏览、全文搜索、AI 总结与回复建议（需 `wxr init`） | `--port` / `WXR_WEB_PORT` / `WEB_PORT=`；`--ui` / `WXR_WEB_UI`（自带 CORS） |
 | **`127.0.0.1:8778`** | DSH 插件加载后自动拉起 | **DeepSeek Harness 插件本地服务**：供左侧栏「微信记录」页面调用 | 环境变量 `WX_BROWSER_PORT` |
 | **`127.0.0.1:8765`** | `./wxr serve` | **离线导出浏览与搜索服务**：托管 `wxr html` 生成的 `export/` 静态页 | `./wxr serve <端口>` |

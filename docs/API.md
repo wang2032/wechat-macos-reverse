@@ -109,7 +109,7 @@
 
 | 分类 | 方法 | 路径 | 底层协议 (`cmdid`) / 数据源 | 密钥依赖 | 跳转 |
 |---|---|---|---|---|---|
-| 系统 | `GET` | `/` | 本地控制台页面 `sendapi_ui.html` | 免密钥 | [§2.1](#21-get--与-get-health) |
+| 系统 | `GET` | `/` | 标准模块化控制台页面 `src/wxr/sendapi_ui/` | 免密钥 | [§2.1](#21-get--与-get-health) |
 | 系统 | `GET` | `/health` | `agent ping` | 免密钥 | [§2.1](#21-get--与-get-health) |
 | 系统 | `GET` | `/api/resolve` | Mach-O 偏移自愈与登录句柄状态 | 免密钥 | [§2.2](#22-get-apiresolve) |
 | 系统 | `GET` | `/api/status` | Agent 详尽运行态与 UI 控件状态 | 免密钥 | [§2.3](#23-get-apistatus--get-apitree--get-apilog--post-apiping) |
@@ -157,7 +157,7 @@
 ## 2. 系统与引擎状态接口
 
 ### 2.1 `GET /` 与 `GET /health`
-- **`GET /`**：返回内置单页控制台 HTML（[src/wxr/sendapi_ui.html](../src/wxr/sendapi_ui.html)）。
+- **`GET /`**：返回内置标准模块化控制台前端（[src/wxr/sendapi_ui/index.html](../src/wxr/sendapi_ui/index.html) + `/styles/*` + `/js/*`，支持 API 工作台、cURL/JS/Python 代码生成、实时消息流与 Webhook 配置）。
 - **`GET /health`**：探活 HTTP 服务及 `wxagent.sock`。即使 Agent 离线也返回 HTTP `200`，通过外层 `ok` 区分是否就绪。
   ```bash
   curl -s http://127.0.0.1:8779/health

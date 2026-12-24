@@ -50,7 +50,17 @@ from . import agent as A
 _CATCH = (Exception, SystemExit)
 
 HERE = pathlib.Path(__file__).resolve().parent
-UI = pathlib.Path(os.environ.get("WXR_SENDAPI_UI") or (HERE / "sendapi_ui.html"))
+UI = pathlib.Path(os.environ.get("WXR_SENDAPI_UI") or (HERE / "sendapi_ui"))
+_UI_FALLBACK = HERE / "sendapi_ui.html"
+
+_STATIC_MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+}
 
 # agent 是单连接的，串行化所有调用
 _LOCK = threading.Lock()
@@ -698,6 +708,45 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _static_file(self, file_path: pathlib.Path) -> bool:
+        if not file_path.is_file():
+            return False
+        ctype = _STATIC_MIME.get(file_path.suffix.lower(), "application/octet-stream")
+        body = file_path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+        return True
+
+    def _serve_ui_index(self):
+        if UI.is_dir():
+            idx = UI / "index.html"
+            if idx.is_file():
+                return self._html(idx.read_text(encoding="utf-8"))
+        elif UI.is_file():
+            return self._html(UI.read_text(encoding="utf-8"))
+        if _UI_FALLBACK.is_file():
+            return self._html(_UI_FALLBACK.read_text(encoding="utf-8"))
+        return self._html("<h1>wxr sendapi</h1>")
+
+    def _serve_ui_asset(self, path: str) -> bool:
+        if not UI.is_dir():
+            return False
+        if not path.startswith(("/styles/", "/js/", "/assets/")):
+            return False
+        rel = path.lstrip("/")
+        root = UI.resolve()
+        try:
+            target = (root / rel).resolve()
+            if not target.is_relative_to(root):
+                return False
+        except Exception:                            # noqa: BLE001
+            return False
+        return self._static_file(target)
+
     def _qs(self):
         u = urllib.parse.urlparse(self.path)
         return u.path, {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
@@ -736,8 +785,10 @@ class H(BaseHTTPRequestHandler):
 
     def _get(self):
         path, qs = self._qs()
-        if path == "/" and self._authed(qs):
-            return self._html(UI.read_text() if UI.exists() else "<h1>wxr sendapi</h1>")
+        if path in ("/", "/index.html") and self._authed(qs):
+            return self._serve_ui_index()
+        if self._serve_ui_asset(path):
+            return
         if not self._authed(qs):
             return self._json({"ok": False, "error": "token 不对"}, 401)
 
