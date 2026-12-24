@@ -29,13 +29,18 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import json
 import os
 import pathlib
+import queue
 import threading
 import time
 import traceback
 import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import agent as A
@@ -50,6 +55,292 @@ UI = HERE / "sendapi_ui.html"
 # agent 是单连接的，串行化所有调用
 _LOCK = threading.Lock()
 TOKEN = ""
+
+_MSG_KIND = {
+    1: "文本", 3: "图片", 34: "语音", 43: "视频", 47: "表情",
+    48: "位置", 49: "卡片", 50: "通话", 10000: "系统", 10002: "撤回",
+}
+
+
+class _WebhookHub:
+    """Webhook 配置与异步投递（不依赖本地 SQLite 密钥）。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._urls: list[str] = []
+        self._secret: str = ""
+        self._self_echo: bool = False
+        self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="wxr-wh")
+        self._sent = 0
+        self._failed = 0
+        self._last_ts = 0
+        self._last_status: int | None = None
+        self._last_error = ""
+
+    def configure(self, urls: list[str] | None = None, secret: str | None = None,
+                  self_echo: bool | None = None):
+        with self._lock:
+            if urls is not None:
+                clean = []
+                for u in urls:
+                    s = (u or "").strip()
+                    if s and s not in clean:
+                        clean.append(s)
+                self._urls = clean
+            if secret is not None:
+                self._secret = secret
+            if self_echo is not None:
+                self._self_echo = bool(self_echo)
+
+    def clear(self):
+        with self._lock:
+            self._urls = []
+            self._secret = ""
+
+    def enabled(self) -> bool:
+        with self._lock:
+            return bool(self._urls)
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "enabled": bool(self._urls),
+                "urls": list(self._urls),
+                "has_secret": bool(self._secret),
+                "self_echo": self._self_echo,
+                "stats": {
+                    "sent": self._sent,
+                    "failed": self._failed,
+                    "last_ts": self._last_ts,
+                    "last_status": self._last_status,
+                    "last_error": self._last_error,
+                },
+            }
+
+    def dispatch(self, event: dict):
+        with self._lock:
+            if not self._urls:
+                return
+            if event.get("mine") and not self._self_echo:
+                return
+            urls = list(self._urls)
+            secret = self._secret
+        payload = json.dumps(event, ensure_ascii=False).encode("utf-8")
+        for u in urls:
+            self._pool.submit(self._post_one, u, payload, secret)
+
+    def _post_one(self, url: str, payload: bytes, secret: str):
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": "wxr-sendapi/1",
+            "X-WXR-Event": "message",
+        }
+        if secret:
+            sig = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+            headers["X-WXR-Signature"] = f"sha256={sig}"
+        last_status: int | None = None
+        last_err = ""
+        ok = False
+        for attempt in range(2):
+            req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=8.0) as resp:
+                    last_status = int(resp.status)
+                    resp.read()
+                if 200 <= last_status < 300:
+                    ok = True
+                    last_err = ""
+                    break
+                last_err = f"HTTP {last_status}"
+            except urllib.error.HTTPError as e:
+                last_status = int(e.code)
+                last_err = f"HTTP {e.code}"
+                if 400 <= e.code < 500:
+                    break
+            except Exception as e:                      # noqa: BLE001
+                last_err = f"{type(e).__name__}: {e}"
+            if attempt == 0:
+                time.sleep(0.3)
+        with self._lock:
+            self._last_ts = int(time.time())
+            self._last_status = last_status
+            self._last_error = last_err
+            if ok:
+                self._sent += 1
+            else:
+                self._failed += 1
+
+
+_WEBHOOK = _WebhookHub()
+
+
+class _RealtimeSyncHub:
+    """免 SQLite 实时消息总线：通过 agent sync_poll 唤醒，广播给 SSE 与 Webhook。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._subs: set[queue.Queue] = set()
+        self._thread: threading.Thread | None = None
+        self._running = False
+        self._seq = 0
+        self._hooked = False
+        self._self_wxid = ""
+        self._last_error = ""
+
+    def ensure_started(self):
+        with self._lock:
+            if self._running and self._thread and self._thread.is_alive():
+                return
+            self._running = True
+            self._thread = threading.Thread(target=self._loop, name="wxr-sync-hub", daemon=True)
+            self._thread.start()
+
+    def stop(self):
+        with self._lock:
+            self._running = False
+
+    def subscribe(self) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=256)
+        with self._lock:
+            self._subs.add(q)
+        self.ensure_started()
+        return q
+
+    def unsubscribe(self, q: queue.Queue):
+        with self._lock:
+            self._subs.discard(q)
+
+    def status(self) -> dict:
+        with self._lock:
+            return {
+                "running": bool(self._running and self._thread and self._thread.is_alive()),
+                "hooked": self._hooked,
+                "seq": self._seq,
+                "subscribers": len(self._subs),
+                "self_wxid": self._self_wxid,
+                "last_error": self._last_error,
+            }
+
+    def _need_poll(self) -> bool:
+        with self._lock:
+            has_subs = bool(self._subs)
+        return has_subs or _WEBHOOK.enabled()
+
+    def _resolve_self_wxid(self):
+        if self._self_wxid:
+            return
+        try:
+            r = A.resolve(timeout=5.0)
+            w = (r.get("self_wxid") or "").strip()
+            if w:
+                with self._lock:
+                    self._self_wxid = w
+        except Exception:                                  # noqa: BLE001
+            pass
+
+    def _normalize_event(self, raw: dict) -> dict:
+        from_u = raw.get("from_user") or ""
+        to_u = raw.get("to_user") or ""
+        sender = raw.get("sender") or from_u
+        self_w = self._self_wxid
+        mine = bool(self_w and (sender == self_w or from_u == self_w))
+        if from_u.endswith("@chatroom"):
+            chat = from_u
+        elif mine and to_u:
+            chat = to_u
+        else:
+            chat = from_u or to_u
+        mt = int(raw.get("msg_type") or 0)
+        return {
+            "type": "message",
+            "source": "newsync",
+            "seq": int(raw.get("seq") or 0),
+            "msg_id": int(raw.get("msg_id") or 0),
+            "new_msg_id": int(raw.get("new_msg_id") or 0),
+            "msg_seq": int(raw.get("msg_seq") or 0),
+            "ts": int(raw.get("create_time") or 0),
+            "msg_type": mt,
+            "kind": _MSG_KIND.get(mt, f"type{mt}"),
+            "chat": chat,
+            "from_user": from_u,
+            "to_user": to_u,
+            "sender": sender,
+            "mine": mine,
+            "text": raw.get("text") or "",
+            "raw_content": raw.get("raw_content") or "",
+            "push_content": raw.get("push_content") or "",
+        }
+
+    def _loop(self):
+        while True:
+            with self._lock:
+                if not self._running:
+                    return
+                since = self._seq
+            if not self._need_poll():
+                time.sleep(0.4)
+                continue
+            if not A.available():
+                with self._lock:
+                    self._hooked = False
+                    self._last_error = "agent socket unavailable"
+                time.sleep(1.0)
+                continue
+            try:
+                if not self._hooked:
+                    hk = A.sync_hook(True, timeout=10.0)
+                    with self._lock:
+                        self._hooked = bool(hk.get("hooked"))
+                        self._seq = max(self._seq, int(hk.get("seq") or 0))
+                        since = self._seq
+                        self._last_error = ""
+                    self._resolve_self_wxid()
+                d = A.sync_poll(since=since, timeout_ms=15000, limit=50)
+                with self._lock:
+                    self._hooked = bool(d.get("hooked", self._hooked))
+                    new_seq = int(d.get("seq") or since)
+                    if new_seq > self._seq:
+                        self._seq = new_seq
+                    self._last_error = ""
+                events = d.get("events") or []
+                if events and not self._self_wxid:
+                    self._resolve_self_wxid()
+                for raw in events:
+                    ev = self._normalize_event(raw)
+                    with self._lock:
+                        subs = list(self._subs)
+                    for q in subs:
+                        try:
+                            q.put_nowait(ev)
+                        except queue.Full:
+                            pass
+                    _WEBHOOK.dispatch(ev)
+            except A.AgentError as e:
+                with self._lock:
+                    self._hooked = False
+                    self._last_error = str(e)
+                time.sleep(1.5 if e.code == 7 else 0.8)
+            except Exception as e:                          # noqa: BLE001
+                with self._lock:
+                    self._last_error = f"{type(e).__name__}: {e}"
+                time.sleep(1.0)
+
+
+_SYNC_HUB = _RealtimeSyncHub()
+
+
+def _valid_webhook_urls(urls: list[str]) -> tuple[list[str], str]:
+    clean: list[str] = []
+    for u in urls:
+        s = (u or "").strip()
+        if not s:
+            continue
+        pu = urllib.parse.urlparse(s)
+        if pu.scheme not in ("http", "https") or not pu.netloc:
+            return [], f"非法 webhook URL: {s}"
+        if s not in clean:
+            clean.append(s)
+    return clean, ""
 
 
 def _agent(op: str, timeout: float = 20.0, **params):
@@ -544,7 +835,31 @@ class H(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": "缺 id"}, 400)
             return self._call_agent("sns_feed", action="detail", id=sid,
                                     group_detail=int(qs.get("group_detail") or 0))
+        if path == "/api/webhook":
+            return self._json({"ok": True, **_WEBHOOK.snapshot(), "sync": _SYNC_HUB.status()})
+        if path == "/api/sync/status":
+            d, err = _agent("sync_hook", 10.0, enable=1) if qs.get("install") == "1" else (None, None)
+            if err:
+                return self._json({"ok": False, **err}, _http_code(err["code"]))
+            out = {"ok": True, "hub": _SYNC_HUB.status()}
+            if d is not None:
+                out["agent"] = d
+            return self._json(out)
         return self._json({"ok": False, "error": "无此接口"}, 404)
+
+    def do_DELETE(self):
+        try:
+            path, qs = self._qs()
+            if not self._authed(qs):
+                return self._json({"ok": False, "error": "token 不对"}, 401)
+            if path == "/api/webhook":
+                _WEBHOOK.clear()
+                return self._json({"ok": True, **_WEBHOOK.snapshot(), "sync": _SYNC_HUB.status()})
+            return self._json({"ok": False, "error": "无此接口"}, 404)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except _CATCH as e:                              # noqa: BLE001
+            self._fail(e)
 
     def _call_agent(self, op: str, timeout: float = 30.0, **params):
         data, err = _agent(op, timeout=timeout, **params)
@@ -553,6 +868,15 @@ class H(BaseHTTPRequestHandler):
         return self._json({"ok": True, **data})
 
     def _sse(self, qs):
+        mode = (qs.get("mode") or "auto").strip().lower()
+        if mode not in ("auto", "sync", "db"):
+            return self._json({"ok": False, "error": f"不支持的 mode: {mode}"}, 400)
+        if mode == "sync":
+            return self._sse_sync(qs)
+        if mode == "auto" and A.available():
+            d, err = _agent("sync_hook", 5.0, enable=1)
+            if d is not None:
+                return self._sse_sync(qs, hook_info=d)
         chat = qs.get("chat", "")
         if not chat:
             return self._sse_all(qs)
@@ -587,6 +911,58 @@ class H(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
+            try:
+                self.wfile.write(b": bye\n\n")
+            except Exception:                        # noqa: BLE001
+                pass
+
+    def _sse_sync(self, qs, hook_info=None):
+        """免 SQLite 实时消息流：直接接收 wxagent newsync hook 推送。"""
+        chat_filter = (qs.get("chat") or "").strip()
+        if chat_filter:
+            chat_filter = _maybe_wxid(chat_filter)
+        limit_s = float(qs.get("seconds", 600))
+        if hook_info is None:
+            if not A.available():
+                return self._json({"ok": False, "code": 7,
+                                   "error": f"agent 没在跑（{A.sock_path()} 不存在）"}, 503)
+            d, err = _agent("sync_hook", 10.0, enable=1)
+            if err:
+                return self._json({"ok": False, **err}, _http_code(err["code"]))
+        else:
+            d = hook_info
+        sub_q = _SYNC_HUB.subscribe()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        t0 = time.time()
+        last_ka = t0
+        try:
+            self._ev({"type": "hello", "mode": "newsync",
+                      "hooked": bool((d or {}).get("hooked")),
+                      "seq": int((d or {}).get("seq") or 0),
+                      "chat": chat_filter})
+            while time.time() - t0 < limit_s:
+                try:
+                    ev = sub_q.get(timeout=1.0)
+                    if chat_filter:
+                        if chat_filter not in (ev.get("chat"), ev.get("from_user"), ev.get("to_user")):
+                            continue
+                    self._ev(ev)
+                    last_ka = time.time()
+                except queue.Empty:
+                    now = time.time()
+                    if now - last_ka >= 15.0:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        last_ka = now
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            _SYNC_HUB.unsubscribe(sub_q)
             try:
                 self.wfile.write(b": bye\n\n")
             except Exception:                        # noqa: BLE001
@@ -966,17 +1342,54 @@ class H(BaseHTTPRequestHandler):
             return self._call_agent("finder_biz", action="batchgetappmsg", urls=urls,
                                     scene=int(body.get("scene") or 0),
                                     subscene=int(body.get("subscene") or 0))
+        if path == "/api/webhook":
+            raw_urls = body.get("urls")
+            if raw_urls is None and "url" in body:
+                u = body.get("url")
+                raw_urls = [u] if isinstance(u, str) else (u or [])
+            if isinstance(raw_urls, str):
+                raw_urls = [x for x in raw_urls.split(",") if x.strip()]
+            clean_urls = None
+            if raw_urls is not None:
+                clean_urls, bad = _valid_webhook_urls(list(raw_urls))
+                if bad:
+                    return self._json({"ok": False, "error": bad}, 400)
+            secret = body.get("secret") if "secret" in body else None
+            self_echo = bool(body["self_echo"]) if "self_echo" in body else None
+            _WEBHOOK.configure(urls=clean_urls, secret=secret, self_echo=self_echo)
+            if _WEBHOOK.enabled():
+                _SYNC_HUB.ensure_started()
+            return self._json({"ok": True, **_WEBHOOK.snapshot(), "sync": _SYNC_HUB.status()})
+        if path == "/api/sync/hook":
+            enable = bool(body.get("enable", True))
+            d, err = _agent("sync_hook", 15.0, enable=1 if enable else 0)
+            if err:
+                return self._json({"ok": False, **err}, _http_code(err["code"]))
+            if enable:
+                _SYNC_HUB.ensure_started()
+            return self._json({"ok": True, **(d or {}), "hub": _SYNC_HUB.status()})
         return self._json({"ok": False, "error": "无此接口"}, 404)
 
 
-def serve(host="127.0.0.1", port=8779, token=""):
+def serve(host="127.0.0.1", port=8779, token="", webhook="", webhook_secret="", webhook_self_echo=False):
     global TOKEN
     TOKEN = token or os.environ.get("WXR_TOKEN", "")
+    wh_raw = webhook or os.environ.get("WXR_WEBHOOK", "")
+    wh_sec = webhook_secret or os.environ.get("WXR_WEBHOOK_SECRET", "")
+    wh_echo = bool(webhook_self_echo or os.environ.get("WXR_WEBHOOK_SELF_ECHO", "") in ("1", "true", "yes"))
+    if wh_raw:
+        urls, bad = _valid_webhook_urls([x for x in wh_raw.split(",") if x.strip()])
+        if bad:
+            raise SystemExit(bad)
+        _WEBHOOK.configure(urls=urls, secret=wh_sec, self_echo=wh_echo)
     srv = ThreadingHTTPServer((host, port), H)
     srv.daemon_threads = True
     print(f"wxr sendapi → http://{host}:{port}  (agent socket: {A.sock_path()})", flush=True)
     if TOKEN:
         print("已启用 token（X-WXR-Token / ?token=）", flush=True)
+    if _WEBHOOK.enabled():
+        print(f"已启用 webhook → {', '.join(_WEBHOOK.snapshot()['urls'])}", flush=True)
+        _SYNC_HUB.ensure_started()
     d, err = _agent("ping", 3.0)
     print("agent: " + ("在跑 pid=%s 微信 %s" % (d.get("pid"), d.get("version")) if d
                        else f"未就绪 → {err['error']}"), flush=True)
@@ -985,6 +1398,7 @@ def serve(host="127.0.0.1", port=8779, token=""):
     except KeyboardInterrupt:
         pass
     finally:
+        _SYNC_HUB.stop()
         srv.server_close()
 
 
@@ -993,8 +1407,11 @@ def main(argv=None):
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8779)
     p.add_argument("--token", default="", help="留空=不校验（只绑本机时通常不需要）")
+    p.add_argument("--webhook", default="", help="收到新消息时异步 POST JSON 到该 URL（逗号分隔可多个）")
+    p.add_argument("--webhook-secret", default="", help="可选 HMAC-SHA256 签名密钥（X-WXR-Signature）")
+    p.add_argument("--webhook-self-echo", action="store_true", help="也推送自己发出的消息")
     a = p.parse_args(argv)
-    serve(a.host, a.port, a.token)
+    serve(a.host, a.port, a.token, a.webhook, a.webhook_secret, a.webhook_self_echo)
 
 
 if __name__ == "__main__":

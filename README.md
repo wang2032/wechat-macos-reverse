@@ -3,7 +3,7 @@
 **把本机 macOS 微信 4.2 变成可查询、可导出、可收发、可编程调度的本地数据与协议服务。**
 
 - **读侧**：纯本地只读（APFS `cp -c` 快照 + SQLCipher 解密，不改原库）；解密库与汇总库都在你自己的机器上。
-- **写/协议侧**：通过进程内注入的 `wxagent.dylib` 对接本地 HTTP/SSE 服务 `wxr sendapi`（`:8779`），支持**免本地数据库密钥**直调文本发送、好友/群管理、朋友圈、拍一拍、撤回、视频号/公众号等 20+ 私有 CGI 接口。
+- **写/协议侧**：通过进程内注入的 `wxagent.dylib` 对接本地 HTTP/SSE 服务 `wxr sendapi`（`:8779`），支持**免本地数据库密钥**直调文本发送、**`newsync` 实时收消息 + Webhook 推送**、好友/群管理、朋友圈、拍一拍、撤回、视频号/公众号等 20+ 私有 CGI 接口。
 
 > 这是给自己账号做的数据与自动化工具，不是「微信客户端破解」教程。只处理**你自己的**设备与账号。
 
@@ -19,7 +19,7 @@
 | 全量汇总成单文件 SQLite | ✅ | `wxr export`（含 `build`） |
 | 可离线浏览的聊天网页 / 朋友圈页 | ✅ | `wxr html` |
 | 本地 HTTP 服务 + 三栏界面 | ✅ | `wxr web` |
-| 收发与协议服务（控制台 + HTTP/SSE） | ✅ | `wxr sendapi`（:8779），见 [`docs/API.md`](docs/API.md) |
+| 收发与协议服务（控制台 + HTTP/SSE/Webhook） | ✅ | `wxr sendapi`（:8779），含免密钥实时收消息，见 [`docs/API.md`](docs/API.md) |
 | 某天「我参与过」的日报 | ✅ | `wxr digest` |
 | 增量监听新消息 | ✅ | `wxr watch` |
 | 语言画像（说话风格量化） | ✅ | `wxr persona` |
@@ -102,7 +102,7 @@ wxr export                                  # 全量导出 + 汇总库 export/we
 wxr html                                    # 静态页面 export/index.html
 wxr persona --viz                           # 语言画像 + 可视化页
 wxr web                                     # 本地界面 http://127.0.0.1:8777
-wxr sendapi                                 # 收发与协议服务 http://127.0.0.1:8779（发消息/好友/群/朋友圈免 DB 密钥；读库与 SSE 需密钥）
+wxr sendapi                                 # 收发与协议服务 http://127.0.0.1:8779（支持 --webhook 免 DB 密钥实时推送）
 ```
 
 ---
@@ -151,7 +151,7 @@ docs/               API / ROADMAP / PRIVATE_INTERFACES / ARCHITECTURE / FEATURES
 
 1. **主路径（`via="core"`，默认，Route K → CGI 兜底）**：通过 `ServiceHub_FindExisting` + `GetService_create` 校验登录后，在主线程直调 `CoSendTextMessage`（不依赖打开会话窗口、不碰 UI）；失败时自动回落 `newsendmsg` CGI（也支持显式 `via="cgi"`）。
 2. **UI 兜底路径（`via="slot"` / `via="key"`）**：保留 Qt 元数据槽（`setPlainText` + `qt_static_metacall(Send)`）与 AppKit 合成键路径。
-3. **非协程 Raw-PB CGI 引擎（`SendCgiCore` + `RawPbCgiTask`）**：自建 `CgiTaskBase` 虚表桥接微信底层网络层，**无需本地 SQLite 密钥**即可直接暴露协议级接口：`/api/friends`（拉好友/群）、`/api/contacts/*`（搜友/加友/删友）、`/api/chatrooms/*`（建群/拉踢/改名/公告）、`/api/sns/*`（发朋友圈/赞/评/删/拉流）、`/api/pat`、`/api/revoke`、`/api/finder/call`、`/api/biz/appmsg` 及通用 `/api/rawcgi`。
+3. **非协程 Raw-PB CGI 引擎与免密钥实时收包**：自建 `CgiTaskBase` 虚表桥接底层网络层，**无需本地 SQLite 密钥**即可调用 `/api/friends`、`/api/contacts/*`、`/api/chatrooms/*`、`/api/sns/*`、`/api/pat`、`/api/revoke`、`/api/finder/call`、`/api/biz/appmsg` 及 `/api/rawcgi`；同时通过 `CgiClient::vt[5]` + `newsync::Buf2Resp` 虚表拦截实现免密钥 SSE 与 `--webhook` / `/api/webhook` 实时推送。
 
 ```bash
 make agent && make probe          # 静态自校验（Qt 链 + Route K + CgiEngine，不需要注入）
@@ -195,5 +195,45 @@ wxr send --chat 文件传输助手 --text "wxr selftest"
 - [`ydotdog/wechat-export-macos`](https://github.com/ydotdog/wechat-export-macos)：4.0.x 的 `x'<key><salt>'` 扫描与 SQLCipher 参数，本项目的起点（4.2 上已失效）。
 - SQLCipher 4 的页格式与 HMAC 计算。
 - 微信 4.2 的 UI 栈是静态链接的 Qt（`mmui::*`），底层业务与网络走 C++20 协程服务与 `CgiClient::SendCgiCore` —— 发送与协议操作优先走进程内无 UI 内核直调，不再依赖模拟按键或事件投递。
+
+---
+
+## 交流、合作与赞赏
+
+如果这个项目对你有帮助，欢迎加群交流折腾经验、反馈问题，或请作者喝杯咖啡 ☕
+
+- **QQ 交流群**：`947986727`（码农乌托邦）
+- **商务 / 技术合作**：QQ `3114306330`（**添加好友请务必备注来意**）
+
+<table>
+  <tr>
+    <td align="center" valign="middle" width="260">
+      <img src="docs/assets/qq-group.jpg" height="280" alt="QQ 交流群：码农乌托邦（947986727）" />
+    </td>
+    <td align="center" valign="middle" width="260">
+      <img src="docs/assets/qq-author.jpg" height="280" alt="作者 QQ：3114306330（添加请备注来意）" />
+    </td>
+    <td align="center" valign="middle" width="260">
+      <img src="docs/assets/sponsor-wechat.png" width="240" alt="微信赞赏码（达不溜）" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>QQ 群：码农乌托邦（947986727）</b></sub></td>
+    <td align="center"><sub><b>合作联系：QQ 3114306330（请备注来意）</b></sub></td>
+    <td align="center"><sub><b>微信赞赏（达不溜）</b></sub></td>
+  </tr>
+</table>
+
+---
+
+## 免责声明与法律条款
+
+1. **合法与个人研究用途**：本项目所有代码、逆向分析文档与工具仅用于个人数据备份与技术研究学习，**严禁**用于任何违反所在地法律法规、侵犯他人合法权益或用于黑灰产、垃圾营销、未授权信息采集等非正当用途。
+2. **仅限本人账号与设备**：使用者须保证仅在**本人合法拥有**的设备及本人账号上使用本项目。任何未经授权对他人设备、账号或聊天数据库进行的解密、读取、导出与传播行为，均由行为人自行承担全部法律责任。
+3. **风控与数据风险提示**：进程注入（`DYLD_INSERT_LIBRARIES`）、客户端重签名及调用非官方私有协议**存在触发账号风控（如强制下线、功能受限甚至封号）及数据异常的风险**；使用前请务必做好数据备份，并自行评估相关风险。
+4. **责任豁免（AS-IS）**：本项目按「现状」提供，不作任何明示或暗示的担保。因下载、编译、运行、修改或二次分发本项目所引起的任何直接或间接损失、账号异常、数据损毁或法律纠纷，**均由使用者本人自行承担**，项目作者及贡献者不承担任何责任。
+5. **权利声明与下架联系**：本仓库不包含任何微信客户端原始二进制文件或官方闭源受保护资源。若任何相关权利方认为本项目内容存在不妥之处，请通过上述联系方式联系作者并说明情况，核实后将第一时间配合修改或删除。
+
+---
 
 MIT License，见 [`LICENSE`](LICENSE)。

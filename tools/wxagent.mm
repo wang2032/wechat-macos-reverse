@@ -2149,7 +2149,569 @@ static RawCgiResult wx_send_raw_cgi(const char *uri, uint64_t cmdid,
     }
     return res;
 }
+#endif
 
+// ═══════════════════════════ 免 SQLite 实时消息拦截 (NewSync Hook) ═══════════════════════════
+struct NewsyncHookInfo {
+    uint64_t newsync_wrap;
+    uint64_t task_ctor;
+    uint64_t task_vt;
+    uint64_t buf2resp;
+    uint64_t cmdid;
+    bool ok;
+    char err[128];
+};
+
+static NewsyncHookInfo resolve_newsync_hook(void) {
+    static NewsyncHookInfo cached = {};
+    static bool done = false;
+    if (done) return cached;
+    done = true;
+
+    NewsyncHookInfo &info = cached;
+    CgiEngineInfo ce = resolve_cgi_engine();
+    if (!ce.ok) {
+        snprintf(info.err, sizeof info.err, "cgi engine unresolved");
+        return info;
+    }
+    Seg *tx = NULL;
+    for (int i = 0; i < g_nseg; i++) if (g_seg[i].is_text) { tx = &g_seg[i]; break; }
+    if (!tx) { snprintf(info.err, sizeof info.err, "missing __text"); return info; }
+    const uint32_t *insns = (const uint32_t *)(g_live ? (const void *)(uintptr_t)tx->va : (const void *)(g_file + tx->off));
+    size_t n_ins = (size_t)((g_live ? tx->size : clamp_size(tx->off, tx->size)) / 4);
+
+    uint64_t ns_str = find_cstring_va("/cgi-bin/micromsg-bin/newsync");
+    if (!ns_str) { snprintf(info.err, sizeof info.err, "newsync string not found"); return info; }
+    info.cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/newsync", 138);
+
+    uint64_t ser_fn = 0;
+    for (size_t k = 0; k < n_ins; k++) {
+        if (fast_adrp_add(insns, k, n_ins, tx->va) != ns_str) continue;
+        uint64_t fn = find_func_start(tx->va + (uint64_t)k * 4, insns, tx->va);
+        if (!fn) continue;
+        size_t f_idx = (size_t)((fn - tx->va) / 4);
+        size_t lim = f_idx + 120 < n_ins ? f_idx + 120 : n_ins;
+        for (size_t j = f_idx; j < lim; j++) {
+            if (insns[j] == 0xD65F03C0 && j > f_idx + 8) break;
+            uint64_t tgt = fast_bl_target(insns, j, tx->va);
+            if (tgt == ce.async_send_req) {
+                for (size_t p = (j > 16 ? j - 16 : f_idx); p < j; p++) {
+                    int rd_reg = -1;
+                    uint64_t addr = fast_adr_or_adrp_add(insns, p, n_ins, tx->va, &rd_reg);
+                    if (addr && in_text(addr) && rd_reg == 5) {
+                        info.newsync_wrap = fn;
+                        ser_fn = addr;
+                        break;
+                    }
+                }
+                if (ser_fn) break;
+            }
+        }
+        if (ser_fn) break;
+    }
+
+    if (ser_fn) {
+        size_t s_idx = (size_t)((ser_fn - tx->va) / 4);
+        size_t s_lim = s_idx + 40 < n_ins ? s_idx + 40 : n_ins;
+        for (size_t j = s_idx; j < s_lim; j++) {
+            uint64_t b = fast_bl_target(insns, j, tx->va);
+            if (b && in_text(b)) { info.task_ctor = b; break; }
+        }
+    }
+    if (info.task_ctor) {
+        size_t t_idx = (size_t)((info.task_ctor - tx->va) / 4);
+        size_t t_lim = t_idx + 60 < n_ins ? t_idx + 60 : n_ins;
+        for (size_t j = t_idx; j < t_lim; j++) {
+            uint64_t ad = fast_adr_or_adrp_add(insns, j, n_ins, tx->va, NULL);
+            if (ad && in_rodata(ad)) {
+                uint64_t v2 = rd64(ad + 16), v3 = rd64(ad + 24);
+                if (v2 && v3 && in_text(v2) && in_text(v3)) {
+                    info.task_vt = ad;
+                    info.buf2resp = v3;
+                    break;
+                }
+            }
+            if (insns[j] == 0xD65F03C0 && j > t_idx + 4) break;
+        }
+    }
+    info.ok = (info.cmdid != 0 && info.task_vt != 0 && info.buf2resp != 0);
+    if (!info.ok) {
+        snprintf(info.err, sizeof info.err, "newsync hook resolve failed (wrap=0x%llx ctor=0x%llx vt=0x%llx)",
+                 (unsigned long long)info.newsync_wrap, (unsigned long long)info.task_ctor,
+                 (unsigned long long)info.task_vt);
+    }
+    return info;
+}
+
+#ifndef WXAGENT_CLI
+struct SyncMsgRow {
+    uint64_t seq;
+    int32_t msg_id;
+    int64_t new_msg_id;
+    uint32_t msg_seq;
+    int32_t msg_type;
+    uint32_t create_time;
+    char from_user[192];
+    char to_user[192];
+    char sender[192];
+    std::string text;
+    std::string raw_content;
+    std::string push_content;
+    std::string msg_source;
+};
+
+#define SYNC_RING_CAP 512
+#define SYNC_DEDUP_CAP 1024
+static SyncMsgRow g_sync_ring[SYNC_RING_CAP];
+static uint64_t g_sync_seq = 0;
+static int64_t g_sync_dedup_nmid[SYNC_DEDUP_CAP];
+static int32_t g_sync_dedup_mid[SYNC_DEDUP_CAP];
+static uint32_t g_sync_dedup_pos = 0;
+static pthread_mutex_t g_sync_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_sync_cv = PTHREAD_COND_INITIALIZER;
+
+static void *g_sync_cgi_cli = nullptr;
+static void **g_sync_orig_cli_vt = nullptr;
+static void *g_sync_shadow_cli_vt[32] = {0};
+using CgiStartTaskFn = uint64_t (*)(void *, void *);
+static CgiStartTaskFn g_orig_cgi_start_task = nullptr;
+static std::atomic<bool> g_sync_hook_enabled{false};
+static std::atomic<bool> g_sync_hook_installed{false};
+static uint64_t g_sync_resp_packets = 0;
+static uint64_t g_cgi_submits = 0;
+static uint32_t g_last_cmdids[8] = {0};
+static uint32_t g_last_ns_len = 0;
+static uint32_t g_last_ns_cmdids[8] = {0};
+static int g_last_ns_ncmds = 0;
+
+struct TaskVtShadowSlot {
+    void **orig_vt;
+    void *shadow_vt[16];
+    uint64_t (*orig_buf2resp)(void *, void *);
+};
+#define MAX_SYNC_VT_SLOTS 8
+static TaskVtShadowSlot g_sync_vt_slots[MAX_SYNC_VT_SLOTS] = {};
+static int g_sync_vt_nslots = 0;
+static pthread_mutex_t g_sync_vt_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void pb_read_skstr(const uint8_t *buf, size_t len, char *out, size_t outsz) {
+    out[0] = 0;
+    size_t off = 0;
+    while (off < len) {
+        uint64_t k = 0;
+        if (!pb_read_varint(buf, len, &off, &k)) break;
+        uint32_t f = (uint32_t)(k >> 3), wt = (uint32_t)(k & 7);
+        if (f == 1 && wt == 2) {
+            uint64_t sl = 0;
+            if (!pb_read_varint(buf, len, &off, &sl) || off + sl > len) break;
+            size_t cp = (size_t)sl < outsz - 1 ? (size_t)sl : outsz - 1;
+            memcpy(out, buf + off, cp);
+            out[cp] = 0;
+            return;
+        }
+        if (!pb_skip_field(buf, len, &off, wt)) break;
+    }
+}
+
+static void pb_read_skstr_std(const uint8_t *buf, size_t len, std::string &out) {
+    out.clear();
+    size_t off = 0;
+    while (off < len) {
+        uint64_t k = 0;
+        if (!pb_read_varint(buf, len, &off, &k)) break;
+        uint32_t f = (uint32_t)(k >> 3), wt = (uint32_t)(k & 7);
+        if (f == 1 && wt == 2) {
+            uint64_t sl = 0;
+            if (!pb_read_varint(buf, len, &off, &sl) || off + sl > len) break;
+            out.assign((const char *)(buf + off), (size_t)sl);
+            return;
+        }
+        if (!pb_skip_field(buf, len, &off, wt)) break;
+    }
+}
+
+static bool sync_is_dup_locked(int64_t new_msg_id, int32_t msg_id) {
+    if (!new_msg_id && !msg_id) return false;
+    for (int i = 0; i < SYNC_DEDUP_CAP; i++) {
+        if (new_msg_id && g_sync_dedup_nmid[i] == new_msg_id) return true;
+        if (!new_msg_id && msg_id && g_sync_dedup_mid[i] == msg_id) return true;
+    }
+    uint32_t idx = g_sync_dedup_pos++ % SYNC_DEDUP_CAP;
+    g_sync_dedup_nmid[idx] = new_msg_id;
+    g_sync_dedup_mid[idx] = msg_id;
+    return false;
+}
+
+static void sync_parse_addmsg(const uint8_t *buf, size_t len) {
+    SyncMsgRow row = {};
+    size_t off = 0;
+    while (off < len) {
+        uint64_t k = 0;
+        if (!pb_read_varint(buf, len, &off, &k)) break;
+        uint32_t f = (uint32_t)(k >> 3), wt = (uint32_t)(k & 7);
+        if (wt == 0) {
+            uint64_t v = 0;
+            if (!pb_read_varint(buf, len, &off, &v)) break;
+            if (f == 1) row.msg_id = (int32_t)v;
+            else if (f == 4) row.msg_type = (int32_t)v;
+            else if (f == 9) row.create_time = (uint32_t)v;
+            else if (f == 12) row.new_msg_id = (int64_t)v;
+            else if (f == 13) row.msg_seq = (uint32_t)v;
+        } else if (wt == 2) {
+            uint64_t sl = 0;
+            if (!pb_read_varint(buf, len, &off, &sl) || off + sl > len) break;
+            const uint8_t *p = buf + off;
+            off += (size_t)sl;
+            if (f == 2) pb_read_skstr(p, (size_t)sl, row.from_user, sizeof row.from_user);
+            else if (f == 3) pb_read_skstr(p, (size_t)sl, row.to_user, sizeof row.to_user);
+            else if (f == 5) pb_read_skstr_std(p, (size_t)sl, row.raw_content);
+            else if (f == 10) row.msg_source.assign((const char *)p, (size_t)sl);
+            else if (f == 11) row.push_content.assign((const char *)p, (size_t)sl);
+        } else if (!pb_skip_field(buf, len, &off, wt)) break;
+    }
+    if (!row.from_user[0] && !row.to_user[0]) return;
+    row.text = row.raw_content;
+    snprintf(row.sender, sizeof row.sender, "%s", row.from_user);
+    if (strstr(row.from_user, "@chatroom")) {
+        size_t colon = row.raw_content.find(":\n");
+        if (colon != std::string::npos && colon > 0 && colon < sizeof(row.sender) - 1) {
+            memcpy(row.sender, row.raw_content.data(), colon);
+            row.sender[colon] = 0;
+            row.text = row.raw_content.substr(colon + 2);
+        }
+    }
+    pthread_mutex_lock(&g_sync_mu);
+    if (!sync_is_dup_locked(row.new_msg_id, row.msg_id)) {
+        row.seq = ++g_sync_seq;
+        g_sync_ring[(row.seq - 1) % SYNC_RING_CAP] = std::move(row);
+        pthread_cond_broadcast(&g_sync_cv);
+    }
+    pthread_mutex_unlock(&g_sync_mu);
+}
+
+static void sync_parse_cmd_item(const uint8_t *buf, size_t len) {
+    uint32_t cmd_id = 0;
+    const uint8_t *cmd_buf = nullptr;
+    size_t cmd_buf_len = 0;
+    size_t off = 0;
+    while (off < len) {
+        uint64_t k = 0;
+        if (!pb_read_varint(buf, len, &off, &k)) break;
+        uint32_t f = (uint32_t)(k >> 3), wt = (uint32_t)(k & 7);
+        if (f == 1 && wt == 0) {
+            uint64_t v = 0;
+            if (!pb_read_varint(buf, len, &off, &v)) break;
+            cmd_id = (uint32_t)v;
+        } else if (f == 2 && wt == 2) {
+            uint64_t sl = 0;
+            if (!pb_read_varint(buf, len, &off, &sl) || off + sl > len) break;
+            const uint8_t *sub = buf + off;
+            off += (size_t)sl;
+            // SKBuiltinBuffer_t: field 2 is Buffer
+            size_t soff = 0;
+            while (soff < sl) {
+                uint64_t sk = 0;
+                if (!pb_read_varint(sub, (size_t)sl, &soff, &sk)) break;
+                if ((sk >> 3) == 2 && (sk & 7) == 2) {
+                    uint64_t bl = 0;
+                    if (!pb_read_varint(sub, (size_t)sl, &soff, &bl) || soff + bl > sl) break;
+                    cmd_buf = sub + soff;
+                    cmd_buf_len = (size_t)bl;
+                    soff += (size_t)bl;
+                } else if (!pb_skip_field(sub, (size_t)sl, &soff, (uint32_t)(sk & 7))) break;
+            }
+        } else if (!pb_skip_field(buf, len, &off, wt)) break;
+    }
+    if (cmd_id == 5 && cmd_buf && cmd_buf_len > 0) {
+        sync_parse_addmsg(cmd_buf, cmd_buf_len);
+    }
+    if (g_last_ns_ncmds < 8) g_last_ns_cmdids[g_last_ns_ncmds++] = cmd_id;
+}
+
+static void sync_parse_newsync_resp(const uint8_t *buf, size_t len) {
+    if (!buf || !len || len > (16u << 20)) return;
+    g_last_ns_len = (uint32_t)len;
+    g_last_ns_ncmds = 0;
+    int32_t ret = -1;
+    size_t off = 0;
+    while (off < len) {
+        uint64_t k = 0;
+        if (!pb_read_varint(buf, len, &off, &k)) break;
+        uint32_t f = (uint32_t)(k >> 3), wt = (uint32_t)(k & 7);
+        if (f == 1 && wt == 0) {
+            uint64_t v = 0;
+            if (!pb_read_varint(buf, len, &off, &v)) break;
+            ret = (int32_t)v;
+        } else if (f == 2 && wt == 2) {
+            uint64_t cl_len = 0;
+            if (!pb_read_varint(buf, len, &off, &cl_len) || off + cl_len > len) break;
+            if (ret == 0 || ret == -1) {
+                const uint8_t *cl = buf + off;
+                size_t coff = 0;
+                while (coff < cl_len) {
+                    uint64_t ck = 0;
+                    if (!pb_read_varint(cl, (size_t)cl_len, &coff, &ck)) break;
+                    if ((ck >> 3) == 2 && (ck & 7) == 2) {
+                        uint64_t ilen = 0;
+                        if (!pb_read_varint(cl, (size_t)cl_len, &coff, &ilen) || coff + ilen > cl_len) break;
+                        sync_parse_cmd_item(cl + coff, (size_t)ilen);
+                        coff += (size_t)ilen;
+                    } else if (!pb_skip_field(cl, (size_t)cl_len, &coff, (uint32_t)(ck & 7))) break;
+                }
+            }
+            off += (size_t)cl_len;
+        } else if (!pb_skip_field(buf, len, &off, wt)) break;
+    }
+}
+
+static uint64_t hooked_newsync_buf2resp_slot(int slot, void *task, void *auto_buf) {
+    if (g_sync_hook_enabled.load() && auto_buf && g_cgi_live.autobuf_ptr && g_cgi_live.autobuf_len) {
+        using PtrFn = const uint8_t *(*)(void *, int32_t);
+        using LenFn = uint32_t (*)(void *);
+        const uint8_t *ptr = ((PtrFn)(uintptr_t)g_cgi_live.autobuf_ptr)(auto_buf, 0);
+        uint32_t len = ((LenFn)(uintptr_t)g_cgi_live.autobuf_len)(auto_buf);
+        if (ptr && len > 0 && len < (16u << 20)) {
+            g_sync_resp_packets++;
+            sync_parse_newsync_resp(ptr, len);
+        }
+    }
+    auto fn = g_sync_vt_slots[slot].orig_buf2resp;
+    return fn ? fn(task, auto_buf) : 1;
+}
+
+#define DEF_NS_SLOT(N) \
+    static uint64_t hooked_ns_b2r_##N(void *t, void *ab) { return hooked_newsync_buf2resp_slot(N, t, ab); }
+DEF_NS_SLOT(0) DEF_NS_SLOT(1) DEF_NS_SLOT(2) DEF_NS_SLOT(3)
+DEF_NS_SLOT(4) DEF_NS_SLOT(5) DEF_NS_SLOT(6) DEF_NS_SLOT(7)
+static uint64_t (*g_ns_b2r_thunks[MAX_SYNC_VT_SLOTS])(void *, void *) = {
+    hooked_ns_b2r_0, hooked_ns_b2r_1, hooked_ns_b2r_2, hooked_ns_b2r_3,
+    hooked_ns_b2r_4, hooked_ns_b2r_5, hooked_ns_b2r_6, hooked_ns_b2r_7,
+};
+
+static uint64_t hooked_cgi_start_task(void *cgi_cli, void *task) {
+    if (task) {
+        uint32_t cmdid = *(uint32_t *)((uint8_t *)task + 12);
+        g_last_cmdids[g_cgi_submits % 8] = cmdid;
+        g_cgi_submits++;
+        if (g_sync_hook_enabled.load()) {
+            NewsyncHookInfo ni = resolve_newsync_hook();
+            uint64_t vt_addr = *(uint64_t *)task;
+            if (ni.cmdid && cmdid == (uint32_t)ni.cmdid && vt_addr && in_rodata(vt_addr)) {
+            void **orig_vt = (void **)vt_addr;
+            void **shadow_vt = nullptr;
+            pthread_mutex_lock(&g_sync_vt_mu);
+            for (int i = 0; i < g_sync_vt_nslots; i++) {
+                if (g_sync_vt_slots[i].orig_vt == orig_vt) {
+                    shadow_vt = g_sync_vt_slots[i].shadow_vt;
+                    break;
+                }
+            }
+            if (!shadow_vt && g_sync_vt_nslots < MAX_SYNC_VT_SLOTS) {
+                int idx = g_sync_vt_nslots++;
+                TaskVtShadowSlot &sl = g_sync_vt_slots[idx];
+                sl.orig_vt = orig_vt;
+                for (int k = 0; k < 16; k++) sl.shadow_vt[k] = orig_vt[k];
+                sl.orig_buf2resp = (uint64_t (*)(void *, void *))orig_vt[3];
+                sl.shadow_vt[3] = (void *)g_ns_b2r_thunks[idx];
+                shadow_vt = sl.shadow_vt;
+            }
+            pthread_mutex_unlock(&g_sync_vt_mu);
+            if (shadow_vt) *(void ***)task = shadow_vt;
+            }
+        }
+    }
+    return g_orig_cgi_start_task ? g_orig_cgi_start_task(cgi_cli, task) : 0;
+}
+
+static bool ju64(const char *js, const char *key, uint64_t *out);
+
+static bool install_sync_hook(char *err, size_t errn) {
+    CgiEngineInfo ce = resolve_cgi_engine();
+    g_cgi_live = ce;
+    NewsyncHookInfo ni = resolve_newsync_hook();
+    if (!ce.ok || !ni.ok) {
+        snprintf(err, errn, "%s", !ce.ok ? ce.err : ni.err);
+        return false;
+    }
+    struct ErrBox { char s[128]; };
+    __block bool ok = false;
+    __block ErrBox berr = {};
+    bool ran = on_main(^{
+        using GetCtxRawFn = void *(*)(void);
+        using GetCgiCliFn = void *(*)(void *);
+        void *ctx = ((GetCtxRawFn)(uintptr_t)ce.get_account_ctx_raw)();
+        if (!ctx) { snprintf(berr.s, sizeof berr.s, "AccountContext is null (not logged in?)"); return; }
+        void **ctx_vt = *(void ***)ctx;
+        void *cgi_cli = ((GetCgiCliFn)ctx_vt[3])(ctx);
+        if (!cgi_cli) { snprintf(berr.s, sizeof berr.s, "CgiClient is null"); return; }
+        void **cur_vt = *(void ***)cgi_cli;
+        if (cur_vt == g_sync_shadow_cli_vt) {
+            g_sync_hook_enabled.store(true);
+            g_sync_hook_installed.store(true);
+            ok = true;
+            return;
+        }
+        if (!in_rodata((uint64_t)cur_vt)) {
+            // 热接管场景：前一个 wxagent.dylib 已经挂过影子虚表，靠未改动的 [0]/[1]/[2]/[6] 从只读段反查原虚表
+            void **recovered = nullptr;
+            for (int si = 0; si < g_nsnap && !recovered; si++) {
+                Seg *sg = g_snap[si].seg;
+                if (strcmp(sg->name, "__DATA_CONST") && strcmp(sg->name, "__const")) continue;
+                uint64_t *w = (uint64_t *)sg->va;
+                size_t nw = (size_t)(sg->size / 8);
+                for (size_t i = 0; i + 16 <= nw; i++) {
+                    if (w[i] == (uint64_t)cur_vt[0] && w[i + 1] == (uint64_t)cur_vt[1] &&
+                        w[i + 2] == (uint64_t)cur_vt[2] && w[i + 6] == (uint64_t)cur_vt[6]) {
+                        recovered = (void **)(w + i);
+                        break;
+                    }
+                }
+            }
+            if (!recovered) {
+                snprintf(berr.s, sizeof berr.s, "CgiClient vtable not in rodata");
+                return;
+            }
+            cur_vt = recovered;
+        }
+        g_sync_cgi_cli = cgi_cli;
+        g_sync_orig_cli_vt = cur_vt;
+        for (int i = 0; i < 32; i++) g_sync_shadow_cli_vt[i] = cur_vt[i];
+        g_orig_cgi_start_task = (CgiStartTaskFn)cur_vt[5];
+        g_sync_shadow_cli_vt[5] = (void *)hooked_cgi_start_task;
+        *(void ***)cgi_cli = g_sync_shadow_cli_vt;
+        g_sync_hook_enabled.store(true);
+        g_sync_hook_installed.store(true);
+        ok = true;
+    });
+    if (!ran) { snprintf(err, errn, "main queue timeout"); return false; }
+    if (!ok) snprintf(err, errn, "%s", berr.s);
+    return ok;
+}
+
+static int op_sync_hook(const char *js, char *data, int n, int *code) {
+    int enable = 1;
+    jint(js, "enable", &enable);
+    const char *ep = json_find(js, "enable");
+    if (ep && !strncmp(ep, "false", 5)) enable = 0;
+    NewsyncHookInfo ni = resolve_newsync_hook();
+    char err[128] = {0};
+    bool ok = true;
+    if (enable) {
+        ok = install_sync_hook(err, sizeof err);
+        *code = ok ? 0 : 3;
+    } else {
+        g_sync_hook_enabled.store(false);
+        *code = 0;
+    }
+    pthread_mutex_lock(&g_sync_mu);
+    uint64_t seq = g_sync_seq;
+    pthread_mutex_unlock(&g_sync_mu);
+    char esc_e[256] = {0};
+    jesc(err, esc_e, sizeof esc_e);
+    return snprintf(data, n,
+        "{\"ok\":%s,\"hooked\":%s,\"enabled\":%s,\"cmdid\":%llu,"
+        "\"task_vt\":\"0x%llx\",\"buf2resp\":\"0x%llx\",\"cgi_cli\":\"0x%llx\","
+        "\"cgi_submits\":%llu,\"last_cmdids\":[%u,%u,%u,%u,%u,%u,%u,%u],"
+        "\"last_ns_len\":%u,\"last_ns_ncmds\":%d,\"last_ns_cmdids\":[%u,%u,%u,%u,%u,%u,%u,%u],"
+        "\"packets\":%llu,\"seq\":%llu,\"error\":\"%s\"}",
+        ok ? "true" : "false",
+        g_sync_hook_installed.load() ? "true" : "false",
+        g_sync_hook_enabled.load() ? "true" : "false",
+        (unsigned long long)ni.cmdid, (unsigned long long)ni.task_vt,
+        (unsigned long long)ni.buf2resp, (unsigned long long)(uintptr_t)g_sync_cgi_cli,
+        (unsigned long long)g_cgi_submits,
+        g_last_cmdids[0], g_last_cmdids[1], g_last_cmdids[2], g_last_cmdids[3],
+        g_last_cmdids[4], g_last_cmdids[5], g_last_cmdids[6], g_last_cmdids[7],
+        g_last_ns_len, g_last_ns_ncmds,
+        g_last_ns_cmdids[0], g_last_ns_cmdids[1], g_last_ns_cmdids[2], g_last_ns_cmdids[3],
+        g_last_ns_cmdids[4], g_last_ns_cmdids[5], g_last_ns_cmdids[6], g_last_ns_cmdids[7],
+        (unsigned long long)g_sync_resp_packets, (unsigned long long)seq, esc_e);
+}
+
+static int op_sync_poll(const char *js, char *data, int n, int *code) {
+    uint64_t since = 0;
+    ju64(js, "since", &since);
+    int timeout_ms = 20000; jint(js, "timeout_ms", &timeout_ms);
+    int limit = 50; jint(js, "limit", &limit);
+    if (timeout_ms < 0) timeout_ms = 0;
+    if (timeout_ms > 30000) timeout_ms = 30000;
+    if (limit < 1) limit = 1;
+    if (limit > 100) limit = 100;
+
+    if (!g_sync_hook_installed.load()) {
+        char err[128] = {0};
+        if (!install_sync_hook(err, sizeof err)) {
+            *code = 3;
+            char esc_e[256] = {0};
+            jesc(err, esc_e, sizeof esc_e);
+            return snprintf(data, n, "{\"hooked\":false,\"error\":\"%s\"}", esc_e);
+        }
+    }
+
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += timeout_ms / 1000;
+    deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec += 1;
+        deadline.tv_nsec -= 1000000000L;
+    }
+
+    std::vector<SyncMsgRow> batch;
+    uint64_t cur_seq = 0;
+    pthread_mutex_lock(&g_sync_mu);
+    while (g_sync_seq <= since && timeout_ms > 0) {
+        int rc = pthread_cond_timedwait(&g_sync_cv, &g_sync_mu, &deadline);
+        if (rc == ETIMEDOUT) break;
+    }
+    cur_seq = g_sync_seq;
+    if (cur_seq > since) {
+        uint64_t start = since + 1;
+        if (cur_seq > SYNC_RING_CAP && start <= cur_seq - SYNC_RING_CAP) {
+            start = cur_seq - SYNC_RING_CAP + 1;
+        }
+        for (uint64_t s = start; s <= cur_seq && (int)batch.size() < limit; s++) {
+            batch.push_back(g_sync_ring[(s - 1) % SYNC_RING_CAP]);
+        }
+    }
+    pthread_mutex_unlock(&g_sync_mu);
+
+    *code = 0;
+    int k = snprintf(data, (size_t)n,
+        "{\"hooked\":%s,\"enabled\":%s,\"seq\":%llu,\"packets\":%llu,\"count\":%zu,\"events\":[",
+        g_sync_hook_installed.load() ? "true" : "false",
+        g_sync_hook_enabled.load() ? "true" : "false",
+        (unsigned long long)cur_seq, (unsigned long long)g_sync_resp_packets, batch.size());
+
+    for (size_t i = 0; i < batch.size() && k < n - 1024; i++) {
+        const SyncMsgRow &r = batch[i];
+        static char e_from[512], e_to[512], e_snd[512];
+        jesc(r.from_user, e_from, sizeof e_from);
+        jesc(r.to_user, e_to, sizeof e_to);
+        jesc(r.sender, e_snd, sizeof e_snd);
+        std::string e_txt(r.text.size() * 6 + 16, '\0');
+        std::string e_raw(r.raw_content.size() * 6 + 16, '\0');
+        std::string e_push(r.push_content.size() * 6 + 16, '\0');
+        jesc(r.text.c_str(), &e_txt[0], (int)e_txt.size());
+        jesc(r.raw_content.c_str(), &e_raw[0], (int)e_raw.size());
+        jesc(r.push_content.c_str(), &e_push[0], (int)e_push.size());
+        int need = snprintf(data + k, (size_t)(n - k),
+            "%s{\"seq\":%llu,\"msg_id\":%d,\"new_msg_id\":%lld,\"msg_seq\":%u,"
+            "\"msg_type\":%d,\"create_time\":%u,\"from_user\":\"%s\",\"to_user\":\"%s\","
+            "\"sender\":\"%s\",\"text\":\"%s\",\"raw_content\":\"%s\",\"push_content\":\"%s\"}",
+            i ? "," : "",
+            (unsigned long long)r.seq, r.msg_id, (long long)r.new_msg_id, r.msg_seq,
+            r.msg_type, r.create_time, e_from, e_to, e_snd,
+            e_txt.c_str(), e_raw.c_str(), e_push.c_str());
+        if (need <= 0 || need >= n - k) break;
+        k += need;
+    }
+    if (k < n - 4) k += snprintf(data + k, (size_t)(n - k), "]}");
+    return k;
+}
+#endif
+
+#ifndef WXAGENT_CLI
 static bool ju64(const char *js, const char *key, uint64_t *out) {
     const char *p = json_find(js, key);
     if (!p) return false;
@@ -3514,6 +4076,7 @@ static int op_resolve(char *data, int n) {
     SendChainInfo sc = resolve_send_chain();
     CoreSendInfo cc = resolve_core_chain();
     CgiEngineInfo ce = resolve_cgi_engine();
+    NewsyncHookInfo ni = resolve_newsync_hook();
 #ifndef WXAGENT_CLI
     CoreHandlesDiag ch = cc.ok ? core_probe_or_send(cc, NULL, NULL, false) : CoreHandlesDiag{};
     uint64_t self_uin = query_self_uin();
@@ -3525,7 +4088,12 @@ static int op_resolve(char *data, int n) {
     snprintf(g_cls_out, sizeof g_cls_out, "%s", g_input_class);
     return snprintf(data, n,
         "{\"ok\":%s,\"slide\":\"0x%llx\",\"build\":\"%s\","
-        "\"core_ok\":%s,\"cgi_ok\":%s,\"co_send_text\":\"0x%llx\",\"send_text\":\"0x%llx\","
+        "\"core_ok\":%s,\"cgi_ok\":%s,\"newsync_hook_ok\":%s,"
+#ifndef WXAGENT_CLI
+        "\"sync_hooked\":%s,\"sync_enabled\":%s,\"sync_seq\":%llu,"
+#endif
+        "\"newsync_cmdid\":%llu,\"newsync_task_vt\":\"0x%llx\",\"newsync_buf2resp\":\"0x%llx\","
+        "\"co_send_text\":\"0x%llx\",\"send_text\":\"0x%llx\","
         "\"send_cgi_core\":\"0x%llx\",\"cgi_task_init\":\"0x%llx\",\"get_device_id\":\"0x%llx\","
         "\"get_account_ctx\":\"0x%llx\",\"get_service_hub\":\"0x%llx\",\"get_send_msg_svc\":\"0x%llx\","
 #ifndef WXAGENT_CLI
@@ -3536,7 +4104,13 @@ static int op_resolve(char *data, int n) {
         "\"send_case\":\"0x%llx\",\"send_impl\":\"0x%llx\",\"send_builder\":\"0x%llx\","
         "\"object_ready\":%s,\"view\":\"0x%llx\",\"input\":\"0x%llx\",\"input_class\":\"%s\"}",
         (cc.ok && ce.ok) ? "true" : "false", (unsigned long long)g_slide, g_build,
-        cc.ok ? "true" : "false", ce.ok ? "true" : "false",
+        cc.ok ? "true" : "false", ce.ok ? "true" : "false", ni.ok ? "true" : "false",
+#ifndef WXAGENT_CLI
+        g_sync_hook_installed.load() ? "true" : "false",
+        g_sync_hook_enabled.load() ? "true" : "false",
+        (unsigned long long)g_sync_seq,
+#endif
+        (unsigned long long)ni.cmdid, (unsigned long long)ni.task_vt, (unsigned long long)ni.buf2resp,
         (unsigned long long)cc.co_send_text, (unsigned long long)cc.send_text,
         (unsigned long long)ce.send_cgi_core, (unsigned long long)ce.cgi_task_init,
         (unsigned long long)ce.get_device_id,
@@ -4881,6 +5455,12 @@ static void handle(const char *line, char *out, int outn) {
     } else if (!strcmp(op, "friends")) {
         op_friends(line, data, dn, &code);
         ok = (code == 0);
+    } else if (!strcmp(op, "sync_hook")) {
+        op_sync_hook(line, data, dn, &code);
+        ok = (code == 0);
+    } else if (!strcmp(op, "sync_poll")) {
+        op_sync_poll(line, data, dn, &code);
+        ok = (code == 0);
 #endif
     } else if (!strcmp(op, "snap")) {
         __block NSString *path = nil;
@@ -5397,6 +5977,16 @@ int main(int argc, char **argv) {
                    (unsigned long long)ce.get_device_id);
         } else {
             printf("[WARN] CgiEngine: %s\n", ce.err);
+        }
+        NewsyncHookInfo ni = resolve_newsync_hook();
+        if (ni.ok) {
+            printf("[ OK ] NewsyncHook (Realtime Push)\n");
+            printf("       cmdid=%llu wrap=0x%llx ctor=0x%llx vt=0x%llx buf2resp=0x%llx\n",
+                   (unsigned long long)ni.cmdid, (unsigned long long)ni.newsync_wrap,
+                   (unsigned long long)ni.task_ctor, (unsigned long long)ni.task_vt,
+                   (unsigned long long)ni.buf2resp);
+        } else {
+            printf("[WARN] NewsyncHook: %s\n", ni.err);
         }
     }
     (void)bad;

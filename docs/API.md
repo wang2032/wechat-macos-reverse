@@ -6,9 +6,9 @@
 
 | 项目 | 说明 |
 |---|---|
-| 监听地址 | `http://127.0.0.1:8779`（启动命令 `./wxr sendapi --host 127.0.0.1 --port 8779`） |
-| 协议层能力 | **无需配置本地 SQLite 密钥**（`GET /api/friends`、`/api/send`、`/api/revoke`、`/api/pat`、好友/群管理、朋友圈、视频号、公众号、`/api/rawcgi` 等全部直连微信底层 CGI） |
-| 读库/收消息依赖 | 读历史 DB（`/api/chats` `/api/contacts` `/api/messages` `/api/search` `/api/events`）需先通过 `wxr init` 配置本地数据库密钥 |
+| 监听地址 | `http://127.0.0.1:8779`（启动命令 `./wxr sendapi --host 127.0.0.1 --port 8779 [--webhook <URL>]`） |
+| 协议层能力 | **无需配置本地 SQLite 密钥**（收消息流 `/api/events?mode=sync`、Webhook 推送、`/api/friends`、`/api/send`、`/api/revoke`、`/api/pat`、好友/群管理、朋友圈、视频号、公众号、`/api/rawcgi` 等全部直连微信底层 CGI） |
+| 读历史库依赖 | 读历史 DB（`/api/chats` `/api/contacts` `/api/messages` `/api/search` 及 `/api/events?mode=db`）需先通过 `wxr init` 配置本地数据库密钥 |
 | 实测版本 | 微信 macOS 4.2.2（`build 270855` / `270857` arm64 自愈动态解析） |
 | 鉴权（可选） | 启动传 `--token <SECRET>` 或设 `WXR_TOKEN`；请求头 `X-WXR-Token: <SECRET>` 或查询参数 `?token=<SECRET>` |
 
@@ -85,24 +85,30 @@
 | POST | `/api/biz/appmsg` | `batchgetappmsg` (`2594`) | 批量获取公众号文章信息 |
 | POST | `/api/rawcgi` | 任意 `/cgi-bin/...` | 通用 Protobuf Wire 透传网关（自动按 URI 解析 `cmdid` 并可前置 `BaseRequest`） |
 
-### 1.7 本地 SQLite 读侧与收消息流（**需要 `wxr init` 密钥**）
+### 1.7 免密钥实时收消息与 Webhook 推送（**无需 `wxr init` 密钥**）
+| 方法 | 路径 | 底层机制 | 功能说明 |
+|---|---|---|---|
+| GET | `/api/events` | `newsync` Hook（`mode=auto\|sync`）或 DB 轮询（`mode=db`） | SSE 实时收消息流（agent 在线时 `auto` 自动走 `newsync` 免密钥毫秒级推送；不在线回落 DB 轮询） |
+| GET / POST / DELETE | `/api/webhook` | `newsync` Hook → 异步 HTTP POST | 查询/设置/清空实时消息 Webhook（支持多 URL、`secret` HMAC-SHA256 `X-WXR-Signature`、`self_echo`） |
+| GET / POST | `/api/sync/status` · `/api/sync/hook` | `CgiClient::vt[5]` + `newsync::Buf2Resp` | 查询或启停进程内 `newsync` 拦截状态与收包计数 |
+
+### 1.8 本地 SQLite 历史读侧（**需要 `wxr init` 密钥**）
 | 方法 | 路径 | 数据源 | 功能说明 |
 |---|---|---|---|
 | GET | `/api/chats` | `session.db` + `Msg_*.db` | 最近会话列表 |
 | GET | `/api/contacts` | `contact.db` | 从本地 DB 读取联系人（支持历史缓存大库） |
 | GET | `/api/messages` | `Msg_*.db` | 读取单会话历史消息（支持 `before` / `after` 游标翻页） |
 | GET | `/api/search` | `Msg_*.db` | 跨会话消息全文搜索 |
-| GET | `/api/events` | 本地 DB 轮询 → **SSE 推流** | 实时收消息事件流（单会话传 `?chat=...`，全局流不传 `chat`） |
 
 ---
 
-## 2. 关于收消息与 Webhook 推送
+## 2. 关于免 SQLite 实时收消息与 Webhook 推送
 
-- **当前是否支持 HTTP Webhook 推送？**
-  **暂不支持个人微信来消息的 HTTP Webhook 主动 POST 回调。**
-  当前收消息能力只有 **`GET /api/events`（SSE `text/event-stream` 长连接主动拉流）**，内部每 1.2s–1.5s 轮询本地加密 SQLite 数据库（`SessionTable` / `Msg_*`），因此**必须先用 `wxr init` 配好本地数据库解密密钥**才能收到事件。
-  > 说明：仓库中 `config.json` / `wxr digest --push` 里的 `wecom_webhook` 是向**企业微信群机器人**推每日摘要的通知配置，不是个人微信来消息 Webhook。
-- **如需接入 Webhook 回调**：可在 `sendapi.py` 增加 `--webhook <URL>` 后台推送线程（复用增量检测或 Hook `wechat.dylib` 的 `newsync` 收包点实现免密钥实时推送）。
+- **免密钥实时收消息（`NewSync` Hook）**：
+  注入 `wxagent.dylib` 后，通过对 `CgiClient::vt[5]`（`StartTask`）与 `/cgi-bin/micromsg-bin/newsync`（`cmdid=138`）`CgiTask::vt[3]`（`Buf2Resp`）安装纯堆指针影子虚表，直接从内存 `AutoBuffer` 解出 `NewSyncResponse` → `CmdList` → `AddMsg`（`cmd_id=5`）明文 Protobuf 字段并写入唤醒队列，**无需任何 SQLite 密钥**。
+- **Webhook 异步推送**：
+  - 启动时通过 `--webhook http://127.0.0.1:9000/hook`（或环境变量 `WXR_WEBHOOK`）、`--webhook-secret <SECRET>` 开启；
+  - 也可运行时通过 `POST /api/webhook` 动态设置，投递失败自动重试 1 次，并带可选签名头 `X-WXR-Signature: sha256=<hex>`。
 
 ---
 
@@ -217,10 +223,20 @@ curl -s -X POST http://127.0.0.1:8779/api/rawcgi \
   -d '{"uri":"/cgi-bin/micromsg-bin/getprofile","cmdid":118,"req_b64":"","with_basereq":1}'
 ```
 
-### 3.7 实时收消息（SSE，需先配好 `wxr init` 密钥）
+### 3.7 免 SQLite 实时收消息（SSE）与 Webhook 推送
 ```bash
-# 监听全局新消息流（SSE）
-curl -N "http://127.0.0.1:8779/api/events?seconds=300"
+# 1) 启动时直接挂载 Webhook（可不配 wxr init 密钥）
+./wxr sendapi --port 8779 --webhook http://127.0.0.1:9000/hook --webhook-secret s3cret
+
+# 2) 运行时动态设置 / 查询 / 清空 Webhook
+curl -s -X POST http://127.0.0.1:8779/api/webhook \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"http://127.0.0.1:9000/hook","secret":"s3cret","self_echo":false}'
+curl -s http://127.0.0.1:8779/api/webhook
+curl -s -X DELETE http://127.0.0.1:8779/api/webhook
+
+# 3) 免密钥 SSE 实时收消息流（mode=sync 强制走 newsync Hook，auto 在 agent 在线时优先走 newsync）
+curl -N "http://127.0.0.1:8779/api/events?mode=sync&seconds=300"
 ```
 
 ---
@@ -228,4 +244,4 @@ curl -N "http://127.0.0.1:8779/api/events?seconds=300"
 ## 4. 边界与未支持范围
 
 - **红包 / 转账（`mmpay-bin`）**：仅在 [PRIVATE_INTERFACES.md](./PRIVATE_INTERFACES.md#73-转账与红包-cgi仅静态协议边界记录不实现自动支付绕过) 记录了静态 URI 与路由（`transferplaceorder` / `receivewxhb` / `openwxhb` 等），**不封装**支付密码、安全证书与资金划转绕过逻辑。
-- **Webhook 推送**：当前只有 `GET /api/events` SSE 拉流（依赖本地密钥）；如需 HTTP POST Webhook 主动回调（或无密钥拦截 `newsync` 收包实时推送），可在现有架构基础上继续扩展。
+- **DB 历史回溯**：Webhook 与 `mode=sync` 仅推送进程在线期间到达的新消息；读取离线历史记录与本地库搜索仍需 `wxr init` 配置主密钥。

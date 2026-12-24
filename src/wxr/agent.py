@@ -280,6 +280,16 @@ def friends(seq_wx: int = 0, seq_cr: int = 0, max_pages: int = 25,
                 max_pages=int(max_pages))
 
 
+# ── Batch 4: 免 SQLite 实时消息拦截 (NewSync Hook) ──
+def sync_hook(enable: bool = True, timeout: float = 15.0) -> dict:
+    return call("sync_hook", timeout, enable=1 if enable else 0)
+
+
+def sync_poll(since: int = 0, timeout_ms: int = 20000, limit: int = 50) -> dict:
+    t = max(timeout_ms / 1000.0 + 6.0, 10.0)
+    return call("sync_poll", t, since=int(since), timeout_ms=int(timeout_ms), limit=int(limit))
+
+
 def wait_ready(timeout: float = 30.0) -> bool:
     """等 agent 起来；微信启动时 dylib 会晚一点就绪。"""
     end = time.time() + timeout

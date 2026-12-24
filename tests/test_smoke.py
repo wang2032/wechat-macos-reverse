@@ -277,49 +277,67 @@ class FakeAgentCase(unittest.TestCase):
         cls.srv_unix.listen(8)
         cls.stop = False
 
+        cls.sync_events = []
+        cls.sync_seq = 0
+        def handle_conn(conn):
+            import time as _t
+            with conn:
+                buf = b""
+                while b"\n" not in buf:
+                    d = conn.recv(4096)
+                    if not d:
+                        break
+                    buf += d
+                req = _j.loads(buf.split(b"\n")[0] or b"{}")
+                op = req.get("op")
+                data = {"pid": 4242, "version": "4.2.0", "object_ready": True,
+                        "core_ok": True, "cgi_ok": True, "self_wxid": "wxid_self",
+                        "via": req.get("via") or "slot",
+                        "echo_op": op,
+                        "echo_action": req.get("action"),
+                        "echo_req": req,
+                        "req_wxid": req.get("wxid"),
+                        "chars": len(req.get("text") or "")}
+                if op == "sync_hook":
+                    data.update({"hooked": True, "enabled": True, "seq": cls.sync_seq})
+                elif op == "sync_poll":
+                    since = int(req.get("since") or 0)
+                    t_ms = min(int(req.get("timeout_ms") or 500), 1000)
+                    end_t = _t.time() + t_ms / 1000.0
+                    while cls.sync_seq <= since and _t.time() < end_t and not cls.stop:
+                        _t.sleep(0.05)
+                    evs = [e for e in list(cls.sync_events) if e["seq"] > since]
+                    data.update({"hooked": True, "enabled": True,
+                                 "seq": cls.sync_seq, "count": len(evs), "events": evs})
+                elif op == "friends":
+                    data.update({"self_wxid": "wxid_self", "seq_wx": 1, "seq_cr": 1,
+                                 "continue": 0, "count": 2,
+                                 "wxids": ["wxid_alice", "123@chatroom"]})
+                elif op == "rawcgi" and req.get("uri") == "/cgi-bin/micromsg-bin/batchgetcontactbriefinfo":
+                    import base64 as _b64
+                    def _pv(v):
+                        b=bytearray()
+                        while True:
+                            c=v&0x7f;v>>=7
+                            if v: c|=0x80
+                            b.append(c)
+                            if not v: break
+                        return bytes(b)
+                    def _ps(f, s): eb=s.encode(); return _pv((f<<3)|2)+_pv(len(eb))+eb
+                    def _pm(f, m): return _pv((f<<3)|2)+_pv(len(m))+m
+                    mc = _pm(1, _ps(1, "wxid_alice")) + _pm(2, _ps(1, "Alice")) + _pm(10, _ps(1, "测试好友"))
+                    item = _ps(1, "wxid_alice") + _pm(3, mc)
+                    data["resp_b64"] = _b64.b64encode(_pm(2, item)).decode()
+                conn.sendall((_j.dumps({"id": req.get("id"), "ok": True,
+                                        "code": 0, "data": data}) + "\n").encode())
+
         def loop():
             while not cls.stop:
                 try:
                     conn, _ = cls.srv_unix.accept()
                 except OSError:
                     return
-                with conn:
-                    buf = b""
-                    while b"\n" not in buf:
-                        d = conn.recv(4096)
-                        if not d:
-                            break
-                        buf += d
-                    req = _j.loads(buf.split(b"\n")[0] or b"{}")
-                    op = req.get("op")
-                    data = {"pid": 4242, "version": "4.2.0", "object_ready": True,
-                            "core_ok": True, "cgi_ok": True, "via": req.get("via") or "slot",
-                            "echo_op": op,
-                            "echo_action": req.get("action"),
-                            "echo_req": req,
-                            "req_wxid": req.get("wxid"),
-                            "chars": len(req.get("text") or "")}
-                    if op == "friends":
-                        data.update({"self_wxid": "wxid_self", "seq_wx": 1, "seq_cr": 1,
-                                     "continue": 0, "count": 2,
-                                     "wxids": ["wxid_alice", "123@chatroom"]})
-                    elif op == "rawcgi" and req.get("uri") == "/cgi-bin/micromsg-bin/batchgetcontactbriefinfo":
-                        import base64 as _b64
-                        def _pv(v):
-                            b=bytearray()
-                            while True:
-                                c=v&0x7f;v>>=7
-                                if v: c|=0x80
-                                b.append(c)
-                                if not v: break
-                            return bytes(b)
-                        def _ps(f, s): eb=s.encode(); return _pv((f<<3)|2)+_pv(len(eb))+eb
-                        def _pm(f, m): return _pv((f<<3)|2)+_pv(len(m))+m
-                        mc = _pm(1, _ps(1, "wxid_alice")) + _pm(2, _ps(1, "Alice")) + _pm(10, _ps(1, "测试好友"))
-                        item = _ps(1, "wxid_alice") + _pm(3, mc)
-                        data["resp_b64"] = _b64.b64encode(_pm(2, item)).decode()
-                    conn.sendall((_j.dumps({"id": req.get("id"), "ok": True,
-                                            "code": 0, "data": data}) + "\n").encode())
+                threading.Thread(target=handle_conn, args=(conn,), daemon=True).start()
 
         threading.Thread(target=loop, daemon=True).start()
 
@@ -333,7 +351,10 @@ class FakeAgentCase(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         import os
+        from wxr import sendapi
         cls.stop = True
+        sendapi._SYNC_HUB.stop()
+        sendapi._WEBHOOK.clear()
         cls.http.shutdown()
         cls.http.server_close()
         cls.srv_unix.close()
@@ -464,6 +485,115 @@ class FakeAgentCase(unittest.TestCase):
         c, j = self._req("/api/send", {"chat": "filehelper", "text": "cgi", "via": "cgi"})
         self.assertEqual((c, j["via"]), (200, "cgi"))
 
+    def test_newsync_webhook_and_keyless_sse(self):
+        import hashlib
+        import hmac
+        import json as _j
+        import threading
+        import time as _t
+        import urllib.request as _u
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        received = []
+        done_ev = threading.Event()
+
+        class HookReceiver(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n)
+                sig = self.headers.get("X-WXR-Signature") or ""
+                received.append((sig, raw, _j.loads(raw.decode())))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+                done_ev.set()
+
+        wh_srv = ThreadingHTTPServer(("127.0.0.1", 0), HookReceiver)
+        wh_port = wh_srv.server_address[1]
+        threading.Thread(target=wh_srv.serve_forever, daemon=True).start()
+        try:
+            # 1) Reject bad URL
+            c, _ = self._req("/api/webhook", {"url": "ftp://bad"})
+            self.assertEqual(c, 400)
+
+            # 2) Configure webhook + HMAC secret
+            secret = "s3cret_wh"
+            c, j = self._req("/api/webhook", {
+                "url": f"http://127.0.0.1:{wh_port}/hook",
+                "secret": secret,
+            })
+            self.assertEqual(c, 200)
+            self.assertTrue(j["enabled"])
+            self.assertTrue(j["has_secret"])
+
+            # 3) Subscribe keyless SSE (?mode=sync)
+            sse_events = []
+
+            def read_sse():
+                req = _u.Request(f"http://127.0.0.1:{self.port}/api/events?mode=sync&seconds=2.5")
+                with _u.urlopen(req, timeout=8) as r:
+                    for raw in r:
+                        line = raw.decode().strip()
+                        if line.startswith("data: "):
+                            sse_events.append(_j.loads(line[6:]))
+
+            th = threading.Thread(target=read_sse, daemon=True)
+            th.start()
+            _t.sleep(0.3)
+
+            # 4) Emit fake newsync incoming AddMsg from FakeAgent
+            type(self).sync_seq += 1
+            type(self).sync_events.append({
+                "seq": type(self).sync_seq,
+                "msg_id": 1001,
+                "new_msg_id": 888777666555,
+                "msg_seq": 1,
+                "msg_type": 1,
+                "create_time": 1798100000,
+                "from_user": "wxid_alice",
+                "to_user": "wxid_self",
+                "sender": "wxid_alice",
+                "text": "hello keyless push",
+                "raw_content": "hello keyless push",
+                "push_content": "Alice: hello keyless push",
+            })
+
+            self.assertTrue(done_ev.wait(timeout=5.0), "webhook did not receive newsync message")
+            th.join(timeout=5.0)
+
+            # Verify HMAC signature and payload
+            sig, raw, body = received[0]
+            want_sig = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+            self.assertEqual(sig, want_sig)
+            self.assertEqual(body["source"], "newsync")
+            self.assertEqual(body["chat"], "wxid_alice")
+            self.assertEqual(body["text"], "hello keyless push")
+            self.assertEqual(body["kind"], "文本")
+            self.assertFalse(body["mine"])
+
+            # Verify keyless SSE received hello + message
+            self.assertTrue(any(e.get("type") == "hello" and e.get("mode") == "newsync" for e in sse_events))
+            msgs = [e for e in sse_events if e.get("type") == "message"]
+            self.assertTrue(msgs)
+            self.assertEqual(msgs[0]["text"], "hello keyless push")
+
+            # 5) Check GET & DELETE /api/webhook
+            c, j = self._req("/api/webhook")
+            self.assertEqual(c, 200)
+            self.assertGreaterEqual(j["stats"]["sent"], 1)
+
+            del_req = _u.Request(f"http://127.0.0.1:{self.port}/api/webhook", method="DELETE")
+            with _u.urlopen(del_req, timeout=5) as r:
+                dj = _j.loads(r.read())
+            self.assertFalse(dj["enabled"])
+            self.assertEqual(dj["urls"], [])
+        finally:
+            wh_srv.shutdown()
+            wh_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -477,12 +607,15 @@ class SseCase(unittest.TestCase):
 
     def test_global_stream_pushes_message_after_pending(self):
         import json as _j
+        import os
         import threading
         import time as _t
         import urllib.request as _u
         from http.server import ThreadingHTTPServer
         from wxr import core, sendapi
 
+        old_sock = os.environ.get("WXR_AGENT_SOCK")
+        os.environ["WXR_AGENT_SOCK"] = "/tmp/nonexistent_wxr_sse_test.sock"
         state = {"ts": 1, "ids": [1]}
         fakes = {
             "session_rows": lambda: [{"username": "u1@chatroom", "last_ts": state["ts"],
@@ -527,5 +660,9 @@ class SseCase(unittest.TestCase):
             self.assertEqual(msg["chat"], "u1@chatroom")
             self.assertEqual(msg["kind"], "文本")   # 消息自带 type 不能顶掉事件 type
         finally:
+            if old_sock is None:
+                os.environ.pop("WXR_AGENT_SOCK", None)
+            else:
+                os.environ["WXR_AGENT_SOCK"] = old_sock
             for k, v in saved.items():
                 setattr(core, k, v)
