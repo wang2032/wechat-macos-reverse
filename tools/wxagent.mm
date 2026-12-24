@@ -30,8 +30,10 @@
 #include <string.h>
 #include <stdio.h>
 #ifndef WXAGENT_CLI
+#include <atomic>
 #include <memory>
 #include <string>
+#include <vector>
 #endif
 
 // ═══════════════════════════ 地址空间 ═══════════════════════════
@@ -1123,6 +1125,23 @@ static inline uint64_t fast_adrp_add(const uint32_t *insns, size_t k, size_t n_i
     return 0;
 }
 
+static inline uint64_t fast_adr(const uint32_t *insns, size_t k, uint64_t text_va) {
+    uint32_t i0 = insns[k];
+    if ((i0 & 0x9F000000) != 0x10000000) return 0;
+    int64_t immlo = (i0 >> 29) & 3, immhi = (i0 >> 5) & 0x7FFFF;
+    int64_t imm = (immhi << 2) | immlo;
+    if (imm & (1 << 20)) imm -= (1 << 21);
+    return (text_va + (uint64_t)k * 4) + imm;
+}
+
+static inline uint64_t fast_adr_or_adrp_add(const uint32_t *insns, size_t k, size_t n_ins, uint64_t text_va, int *rd_out) {
+    uint64_t a = fast_adr(insns, k, text_va);
+    if (a) { if (rd_out) *rd_out = (int)(insns[k] & 0x1F); return a; }
+    a = fast_adrp_add(insns, k, n_ins, text_va);
+    if (a && rd_out) *rd_out = (int)(insns[k] & 0x1F);
+    return a;
+}
+
 static inline uint64_t fast_bl_target(const uint32_t *insns, size_t k, uint64_t text_va) {
     uint32_t ins = insns[k];
     if ((ins & 0xFC000000) != 0x94000000) return 0;
@@ -1336,6 +1355,1785 @@ static CoreHandlesDiag core_probe_or_send(const CoreSendInfo &ci, const char *wx
     if (!ran) {
         snprintf(out.err, sizeof out.err, "main queue timeout");
         return out;
+    }
+    return r;
+}
+#endif
+
+// ═══════════════════════════ 通用底层 CGI 引擎 (Raw-PB CGI Bridge) ═══════════════════════════
+struct CgiEngineInfo {
+    uint64_t async_send_req;
+    uint64_t send_cgi_core;
+    uint64_t cgi_task_init;
+    uint64_t autobuf_write;
+    uint64_t autobuf_ptr;
+    uint64_t autobuf_len;
+    uint64_t get_account_ctx_raw;
+    uint64_t get_device_id;
+    uint64_t pat_wrap;
+    uint64_t pat_task_vt;
+    uint64_t pat_cmdid;
+    bool ok;
+    char err[128];
+};
+
+static uint64_t find_cstring_va(const char *needle) {
+    Seg *cs = seg_of("__cstring");
+    if (!cs) cs = seg_of("__TEXT");
+    if (!cs) return 0;
+    const uint8_t *ptr = g_live ? (const uint8_t *)(uintptr_t)cs->va : (g_file + cs->off);
+    uint64_t len = g_live ? cs->size : clamp_size(cs->off, cs->size);
+    size_t nlen = strlen(needle);
+    for (uint64_t off = 0; off + nlen + 1 <= len; off++) {
+        if (ptr[off] == (uint8_t)needle[0] && (off == 0 || ptr[off - 1] == 0) &&
+            memcmp(ptr + off, needle, nlen + 1) == 0) {
+            return cs->va + off;
+        }
+    }
+    return 0;
+}
+
+static uint64_t resolve_cgi_cmdid_by_uri(const char *uri, uint64_t fallback_cmdid) {
+    uint64_t str_va = find_cstring_va(uri);
+    if (!str_va) return fallback_cmdid;
+    Seg *tx = NULL;
+    for (int i = 0; i < g_nseg; i++) if (g_seg[i].is_text) { tx = &g_seg[i]; break; }
+    if (!tx) return fallback_cmdid;
+    const uint32_t *insns = (const uint32_t *)(g_live ? (const void *)(uintptr_t)tx->va : (const void *)(g_file + tx->off));
+    size_t n_ins = (size_t)((g_live ? tx->size : clamp_size(tx->off, tx->size)) / 4);
+    for (size_t k = 0; k < n_ins; k++) {
+        if (fast_adrp_add(insns, k, n_ins, tx->va) == str_va) {
+            // 在 CgiConfig 描述符构造中，紧接 URI 加载之前通常有 MOV W?, #cmdid
+            size_t lo = k > 18 ? k - 18 : 0;
+            for (size_t j = k; j > lo; j--) {
+                uint32_t ins = insns[j];
+                // MOVZ Wd, #imm16 -> (ins & 0xFFE00000) == 0x52800000 (or shift 16: 0x52A00000)
+                if ((ins & 0xFF800000) == 0x52800000) {
+                    uint32_t hw = (ins >> 21) & 3;
+                    uint64_t imm = ((uint64_t)((ins >> 5) & 0xFFFF)) << (hw * 16);
+                    if (imm > 10 && imm < 100000 && imm != 0x20 && imm != 0x28 && imm != 0x30) {
+                        // 验证不是 operator new 长度：检查下一条是否 MOVK，或者 cmdid != 常见 malloc 大小
+                        if (j + 1 < k && (insns[j + 1] & 0xFF800000) == 0x72800000 &&
+                            (insns[j + 1] & 0x1F) == (ins & 0x1F)) {
+                            uint32_t hw2 = (insns[j + 1] >> 21) & 3;
+                            imm |= ((uint64_t)((insns[j + 1] >> 5) & 0xFFFF)) << (hw2 * 16);
+                        }
+                        if (imm >= 100 || imm == 36 || imm == 37 || imm == 34 || imm == 71) return imm;
+                    }
+                }
+            }
+        }
+    }
+    return fallback_cmdid;
+}
+
+static CgiEngineInfo resolve_cgi_engine(void) {
+    static CgiEngineInfo cached = {};
+    static bool done = false;
+    if (done) return cached;
+    done = true;
+
+    CgiEngineInfo &info = cached;
+    Seg *tx = NULL;
+    for (int i = 0; i < g_nseg; i++) if (g_seg[i].is_text) { tx = &g_seg[i]; break; }
+    if (!tx) { snprintf(info.err, sizeof info.err, "missing __text"); return info; }
+    const uint32_t *insns = (const uint32_t *)(g_live ? (const void *)(uintptr_t)tx->va : (const void *)(g_file + tx->off));
+    size_t n_ins = (size_t)((g_live ? tx->size : clamp_size(tx->off, tx->size)) / 4);
+
+    uint64_t pat_str = find_cstring_va("/cgi-bin/micromsg-bin/sendpat");
+    if (!pat_str) { snprintf(info.err, sizeof info.err, "sendpat string not found"); return info; }
+
+    // 1) 找引用 sendpat 且含 BL AsyncSendRequest 的 Wrap_sendpat 函数
+    uint64_t ser_fn = 0;
+    for (size_t k = 0; k < n_ins; k++) {
+        if (fast_adrp_add(insns, k, n_ins, tx->va) != pat_str) continue;
+        uint64_t fn = find_func_start(tx->va + (uint64_t)k * 4, insns, tx->va);
+        if (!fn) continue;
+        size_t f_idx = (size_t)((fn - tx->va) / 4);
+        size_t lim = f_idx + 120 < n_ins ? f_idx + 120 : n_ins;
+        uint64_t text_bls[8] = {0};
+        size_t text_bl_idx[8] = {0};
+        int nbl = 0;
+        for (size_t j = f_idx; j < lim && nbl < 8; j++) {
+            uint64_t tgt = fast_bl_target(insns, j, tx->va);
+            if (tgt && in_text(tgt)) { text_bls[nbl] = tgt; text_bl_idx[nbl] = j; nbl++; }
+            if (insns[j] == 0xD65F03C0 && j > f_idx + 8) break;
+        }
+        // Wrap_sendpat 含 1..2 个 text BL，最后一个 text BL 即 AsyncSendRequest（前一条或前几条用 X5 加载 ser_fn）
+        if (nbl >= 1) {
+            size_t ak = text_bl_idx[nbl - 1];
+            uint64_t cand_ser = 0;
+            for (size_t p = (ak > 16 ? ak - 16 : f_idx); p < ak; p++) {
+                int rd = -1;
+                uint64_t addr = fast_adr_or_adrp_add(insns, p, n_ins, tx->va, &rd);
+                if (addr && in_text(addr) && rd == 5) { cand_ser = addr; break; }
+            }
+            if (cand_ser) {
+                info.pat_wrap = fn;
+                info.async_send_req = text_bls[nbl - 1];
+                ser_fn = cand_ser;
+                break;
+            }
+        }
+    }
+    if (!info.pat_wrap || !info.async_send_req || !ser_fn) {
+        snprintf(info.err, sizeof info.err, "Wrap_sendpat/AsyncSendRequest not found");
+        return info;
+    }
+    info.pat_cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/sendpat", 849);
+
+    // 2) 从 AsyncSendRequest 里的 closure vtable[6] 找 SendCgiCore (0x3f17154，紧邻 AsyncSendRequest 之前)
+    {
+        size_t a_idx = (size_t)((info.async_send_req - tx->va) / 4);
+        size_t a_lim = a_idx + 180 < n_ins ? a_idx + 180 : n_ins;
+        uint64_t clo_vt = 0;
+        for (size_t j = a_idx; j < a_lim; j++) {
+            uint64_t ad = fast_adr_or_adrp_add(insns, j, n_ins, tx->va, NULL);
+            if (ad && in_rodata(ad)) {
+                uint64_t vt6 = rd64(ad + 48);
+                if (vt6 && in_text(vt6)) { clo_vt = ad; break; }
+            }
+            if (insns[j] == 0xD65F03C0 && j > a_idx + 8) break;
+        }
+        if (clo_vt) {
+            uint64_t clo_call = rd64(clo_vt + 48);
+            size_t c_idx = (size_t)((clo_call - tx->va) / 4);
+            size_t c_lim = c_idx + 260 < n_ins ? c_idx + 260 : n_ins;
+            for (size_t j = c_idx; j < c_lim; j++) {
+                uint64_t b = fast_bl_target(insns, j, tx->va);
+                if (b && in_text(b) && b < info.async_send_req && (info.async_send_req - b) < 0x1000) {
+                    info.send_cgi_core = b;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3) 从 ser_fn -> task_ctor -> pat_task_vt + cgi_task_init + autobuf + get_account_ctx_raw + get_device_id
+    uint64_t task_ctor = 0;
+    {
+        size_t s_idx = (size_t)((ser_fn - tx->va) / 4);
+        size_t s_lim = s_idx + 40 < n_ins ? s_idx + 40 : n_ins;
+        for (size_t j = s_idx; j < s_lim; j++) {
+            uint64_t b = fast_bl_target(insns, j, tx->va);
+            if (b && in_text(b)) { task_ctor = b; break; }
+        }
+    }
+    if (task_ctor) {
+        size_t t_idx = (size_t)((task_ctor - tx->va) / 4);
+        size_t t_lim = t_idx + 60 < n_ins ? t_idx + 60 : n_ins;
+        uint64_t bls[6] = {0};
+        int nb = 0;
+        for (size_t j = t_idx; j < t_lim; j++) {
+            if (!info.pat_task_vt) {
+                uint64_t ad = fast_adr_or_adrp_add(insns, j, n_ins, tx->va, NULL);
+                if (ad && in_rodata(ad)) {
+                    uint64_t v2 = rd64(ad + 16), v3 = rd64(ad + 24);
+                    if (v2 && v3 && in_text(v2) && in_text(v3)) info.pat_task_vt = ad;
+                }
+            }
+            uint64_t b = fast_bl_target(insns, j, tx->va);
+            if (b && in_text(b) && nb < 6) bls[nb++] = b;
+            if (insns[j] == 0xD65F03C0 && j > t_idx + 4) break;
+        }
+        if (nb >= 3) info.cgi_task_init = bls[nb - 1];
+    }
+
+    if (info.pat_task_vt) {
+        uint64_t req2buf = rd64(info.pat_task_vt + 16);
+        uint64_t buf2resp = rd64(info.pat_task_vt + 24);
+        uint64_t fill_base = 0;
+        if (req2buf && in_text(req2buf)) {
+            size_t r_idx = (size_t)((req2buf - tx->va) / 4);
+            size_t r_lim = r_idx + 60 < n_ins ? r_idx + 60 : n_ins;
+            uint64_t bls[8] = {0}; int nb = 0;
+            for (size_t j = r_idx; j < r_lim; j++) {
+                uint64_t b = fast_bl_target(insns, j, tx->va);
+                if (b && in_text(b) && nb < 8) bls[nb++] = b;
+                if (insns[j] == 0xD65F03C0 && j > r_idx + 4) break;
+            }
+            if (nb >= 3) {
+                fill_base = bls[0];
+                info.autobuf_write = bls[nb - 1];
+            }
+        }
+        if (buf2resp && in_text(buf2resp)) {
+            size_t p_idx = (size_t)((buf2resp - tx->va) / 4);
+            size_t p_lim = p_idx + 40 < n_ins ? p_idx + 40 : n_ins;
+            uint64_t bls[6] = {0}; int nb = 0;
+            for (size_t j = p_idx; j < p_lim; j++) {
+                uint64_t b = fast_bl_target(insns, j, tx->va);
+                if (b && in_text(b) && nb < 6) bls[nb++] = b;
+                if (insns[j] == 0xD65F03C0 && j > p_idx + 4) break;
+            }
+            if (nb >= 2) {
+                info.autobuf_ptr = bls[0];
+                info.autobuf_len = bls[1];
+            }
+        }
+        if (fill_base && in_text(fill_base)) {
+            size_t f_idx = (size_t)((fill_base - tx->va) / 4);
+            size_t f_lim = f_idx + 220 < n_ins ? f_idx + 220 : n_ins;
+            for (size_t j = f_idx; j < f_lim; j++) {
+                uint64_t b = fast_bl_target(insns, j, tx->va);
+                if (b && in_text(b) && !info.get_account_ctx_raw) {
+                    // 验证被调用函数是个 < 10 条指令的 getter (sub_3F5C4A4)
+                    size_t g_idx = (size_t)((b - tx->va) / 4);
+                    if (g_idx + 4 < n_ins && insns[g_idx + 2] == 0xD65F03C0)
+                        info.get_account_ctx_raw = b;
+                }
+                if (info.get_account_ctx_raw && b && b != info.get_account_ctx_raw && in_text(b) && !info.get_device_id) {
+                    // 特征：紧跟在 ctx->vt[2]() (BLR X8) 后面的 text BL (sub_3F630FC)
+                    if (j >= 2 && (insns[j - 1] == 0xD63F0100 || insns[j - 2] == 0xD63F0100 ||
+                                   insns[j - 3] == 0xD63F0100 || insns[j - 4] == 0xD63F0100)) {
+                        info.get_device_id = b;
+                    }
+                }
+            }
+        }
+    }
+
+    info.ok = (info.async_send_req && info.send_cgi_core && info.cgi_task_init &&
+               info.autobuf_write && info.autobuf_ptr && info.autobuf_len &&
+               info.get_account_ctx_raw && info.get_device_id);
+    if (!info.ok) {
+        snprintf(info.err, sizeof info.err,
+                 "incomplete cgi chain: core=0x%llx init=0x%llx w=0x%llx ctx=0x%llx dev=0x%llx",
+                 (unsigned long long)info.send_cgi_core, (unsigned long long)info.cgi_task_init,
+                 (unsigned long long)info.autobuf_write, (unsigned long long)info.get_account_ctx_raw,
+                 (unsigned long long)info.get_device_id);
+    }
+    return info;
+}
+
+#ifndef WXAGENT_CLI
+// ── Minimal Protobuf Wire Encoder & Response Parser ──
+struct PbW {
+    std::vector<uint8_t> b;
+    void varint(uint64_t v) {
+        do {
+            uint8_t c = (uint8_t)(v & 0x7F);
+            v >>= 7;
+            if (v) c |= 0x80;
+            b.push_back(c);
+        } while (v);
+    }
+    void tag(uint32_t f, uint32_t wt) { varint(((uint64_t)f << 3) | wt); }
+    void u32(uint32_t f, uint32_t v) { tag(f, 0); varint(v); }
+    void i32(uint32_t f, int32_t v)  { tag(f, 0); varint((uint64_t)(int64_t)v); }
+    void u64(uint32_t f, uint64_t v) { tag(f, 0); varint(v); }
+    void bytes(uint32_t f, const void *p, size_t n) {
+        tag(f, 2);
+        varint(n);
+        if (n) {
+            const uint8_t *cp = (const uint8_t *)p;
+            b.insert(b.end(), cp, cp + n);
+        }
+    }
+    void str(uint32_t f, const std::string &s) { bytes(f, s.data(), s.size()); }
+    void msg(uint32_t f, const PbW &sub) { bytes(f, sub.b.data(), sub.b.size()); }
+};
+
+static bool pb_read_varint(const uint8_t *p, size_t n, size_t *off, uint64_t *out) {
+    uint64_t v = 0;
+    int s = 0;
+    while (*off < n && s < 64) {
+        uint8_t c = p[(*off)++];
+        v |= (uint64_t)(c & 0x7F) << s;
+        if ((c & 0x80) == 0) { *out = v; return true; }
+        s += 7;
+    }
+    return false;
+}
+
+static bool pb_skip_field(const uint8_t *p, size_t n, size_t *off, uint32_t wt) {
+    uint64_t u = 0;
+    switch (wt) {
+        case 0: return pb_read_varint(p, n, off, &u);
+        case 1: if (*off + 8 > n) return false; *off += 8; return true;
+        case 2: if (!pb_read_varint(p, n, off, &u) || *off + u > n) return false; *off += (size_t)u; return true;
+        case 5: if (*off + 4 > n) return false; *off += 4; return true;
+        default: return false;
+    }
+}
+
+static void pb_parse_base_resp(const uint8_t *buf, size_t len, int32_t *ret_out, std::string *errmsg_out) {
+    *ret_out = -999;
+    errmsg_out->clear();
+    size_t off = 0;
+    while (off < len) {
+        uint64_t k = 0;
+        if (!pb_read_varint(buf, len, &off, &k)) break;
+        uint32_t f = (uint32_t)(k >> 3), wt = (uint32_t)(k & 7);
+        if (f == 1 && wt == 2) {
+            uint64_t slen = 0;
+            if (!pb_read_varint(buf, len, &off, &slen) || off + slen > len) break;
+            const uint8_t *sub = buf + off;
+            size_t soff = 0;
+            while (soff < slen) {
+                uint64_t sk = 0;
+                if (!pb_read_varint(sub, (size_t)slen, &soff, &sk)) break;
+                uint32_t sf = (uint32_t)(sk >> 3), swt = (uint32_t)(sk & 7);
+                if (sf == 1 && swt == 0) {
+                    uint64_t rv = 0;
+                    if (!pb_read_varint(sub, (size_t)slen, &soff, &rv)) break;
+                    *ret_out = (int32_t)rv;
+                } else if (sf == 2 && swt == 2) {
+                    uint64_t mlen = 0;
+                    if (!pb_read_varint(sub, (size_t)slen, &soff, &mlen) || soff + mlen > slen) break;
+                    // SKBuiltinString_t: field 1 is string
+                    const uint8_t *ms = sub + soff;
+                    size_t moff = 0;
+                    while (moff < mlen) {
+                        uint64_t mk = 0;
+                        if (!pb_read_varint(ms, (size_t)mlen, &moff, &mk)) break;
+                        if ((mk >> 3) == 1 && (mk & 7) == 2) {
+                            uint64_t strl = 0;
+                            if (!pb_read_varint(ms, (size_t)mlen, &moff, &strl) || moff + strl > mlen) break;
+                            errmsg_out->assign((const char *)(ms + moff), (size_t)strl);
+                            moff += (size_t)strl;
+                        } else if (!pb_skip_field(ms, (size_t)mlen, &moff, (uint32_t)(mk & 7))) break;
+                    }
+                    soff += (size_t)mlen;
+                } else if (!pb_skip_field(sub, (size_t)slen, &soff, swt)) break;
+            }
+            return;
+        }
+        if (!pb_skip_field(buf, len, &off, wt)) break;
+    }
+}
+
+static const char *json_find(const char *js, const char *key);
+static bool jstr(const char *js, const char *key, char *out, int n);
+static bool jint(const char *js, const char *key, int *out);
+static void jesc(const char *s, char *out, int n);
+
+static void pb_summarize_json(const uint8_t *buf, size_t len, std::string &out, int depth = 0) {
+    if (depth > 3) { out += "{}"; return; }
+    out += "{";
+    size_t off = 0;
+    int cnt = 0;
+    while (off < len && cnt < 48) {
+        uint64_t k = 0;
+        if (!pb_read_varint(buf, len, &off, &k)) break;
+        uint32_t f = (uint32_t)(k >> 3), wt = (uint32_t)(k & 7);
+        if (cnt > 0) out += ",";
+        cnt++;
+        char fk[32]; snprintf(fk, sizeof fk, "\"f%u\":", f);
+        out += fk;
+        if (wt == 0) {
+            uint64_t v = 0;
+            if (!pb_read_varint(buf, len, &off, &v)) break;
+            char nb[32]; snprintf(nb, sizeof nb, "%llu", (unsigned long long)v);
+            out += nb;
+        } else if (wt == 2) {
+            uint64_t sl = 0;
+            if (!pb_read_varint(buf, len, &off, &sl) || off + sl > len) break;
+            const uint8_t *sp = buf + off;
+            off += (size_t)sl;
+            bool is_ascii_utf8 = (sl > 0 && sl <= 512);
+            for (size_t i = 0; i < sl && is_ascii_utf8; i++) {
+                uint8_t c = sp[i];
+                if (c < 0x20 && c != '\n' && c != '\r' && c != '\t') is_ascii_utf8 = false;
+            }
+            if (is_ascii_utf8) {
+                char *esc = (char *)malloc((size_t)sl * 6 + 16);
+                std::string tmp((const char *)sp, (size_t)sl);
+                jesc(tmp.c_str(), esc, (int)(sl * 6 + 16));
+                out += "\""; out += esc; out += "\"";
+                free(esc);
+            } else {
+                char lb[32]; snprintf(lb, sizeof lb, "\"<bytes:%llu>\"", (unsigned long long)sl);
+                out += lb;
+            }
+        } else if (wt == 1) {
+            if (off + 8 > len) break;
+            uint64_t v = 0; memcpy(&v, buf + off, 8); off += 8;
+            char nb[32]; snprintf(nb, sizeof nb, "%llu", (unsigned long long)v);
+            out += nb;
+        } else if (wt == 5) {
+            if (off + 4 > len) break;
+            uint32_t v = 0; memcpy(&v, buf + off, 4); off += 4;
+            char nb[32]; snprintf(nb, sizeof nb, "%u", v);
+            out += nb;
+        } else break;
+    }
+    out += "}";
+}
+
+static std::string base64_encode(const uint8_t *data, size_t len) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t n = ((uint32_t)data[i]) << 16;
+        if (i + 1 < len) n |= ((uint32_t)data[i + 1]) << 8;
+        if (i + 2 < len) n |= (uint32_t)data[i + 2];
+        out.push_back(tbl[(n >> 18) & 0x3F]);
+        out.push_back(tbl[(n >> 12) & 0x3F]);
+        out.push_back((i + 1 < len) ? tbl[(n >> 6) & 0x3F] : '=');
+        out.push_back((i + 2 < len) ? tbl[n & 0x3F] : '=');
+    }
+    return out;
+}
+
+static std::vector<uint8_t> base64_decode(const char *s) {
+    std::vector<uint8_t> out;
+    uint32_t buf = 0; int bits = 0;
+    for (; *s; s++) {
+        int v = -1;
+        char c = *s;
+        if (c >= 'A' && c <= 'Z') v = c - 'A';
+        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') v = c - '0' + 52;
+        else if (c == '+') v = 62;
+        else if (c == '/') v = 63;
+        else continue;
+        buf = (buf << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back((uint8_t)((buf >> bits) & 0xFF));
+        }
+    }
+    return out;
+}
+
+struct RawCgiResult {
+    bool ok;
+    int32_t err_type;
+    int32_t err_code;
+    int32_t base_ret;
+    uint32_t task_id;
+    std::string base_err;
+    std::vector<uint8_t> resp_bytes;
+    char err[160];
+};
+
+struct RawCgiWaitState {
+    dispatch_semaphore_t sem;
+    std::vector<uint8_t> req_wire;
+    std::vector<uint8_t> resp_wire;
+    int32_t err_type = -1;
+    int32_t err_code = -1;
+    std::atomic<bool> finished{false};
+};
+
+// CgiTaskBase exact 128B prefix + shared_ptr<RawCgiWaitState>
+struct alignas(8) RawPbCgiTask {
+    void **vt;                // +0
+    uint32_t task_id;         // +8
+    uint32_t cmdid;           // +12
+    uint32_t one_val;         // +16
+    uint32_t _p20;            // +20
+    std::string uri;          // +24..47
+    uint32_t flags;           // +48
+    uint32_t _p52;            // +52
+    std::string tag;          // +56..79
+    uint8_t cb_slot[32];      // +80..111 (std::function<void(CgiTask*, int, int)>)
+    uint8_t b112;             // +112
+    uint8_t _p113[3];
+    uint32_t u116;            // +116
+    uint32_t u120;            // +120
+    uint32_t _p124;           // +124
+    std::shared_ptr<RawCgiWaitState> state; // +128
+};
+static_assert(offsetof(RawPbCgiTask, uri) == 24, "CgiTask uri offset");
+static_assert(offsetof(RawPbCgiTask, tag) == 56, "CgiTask tag offset");
+static_assert(offsetof(RawPbCgiTask, cb_slot) == 80, "CgiTask cb_slot offset");
+static_assert(offsetof(RawPbCgiTask, state) == 128, "CgiTask state offset");
+
+struct RawPbCbFunc {
+    void **vt;
+    std::shared_ptr<RawCgiWaitState> state;
+};
+
+static CgiEngineInfo g_cgi_live = {};
+
+static void raw_cb_nop(void *) {}
+static void raw_cb_del_nop(void *p) { ::operator delete(p, sizeof(RawPbCbFunc)); }
+static void *raw_cb_clone(void *p) {
+    auto *src = (RawPbCbFunc *)p;
+    auto *dst = (RawPbCbFunc *)::operator new(sizeof(RawPbCbFunc));
+    new (dst) RawPbCbFunc{src->vt, src->state};
+    return dst;
+}
+static void raw_cb_clone_to(void *p, void *dst_buf) {
+    auto *src = (RawPbCbFunc *)p;
+    new (dst_buf) RawPbCbFunc{src->vt, src->state};
+}
+static void raw_cb_destroy(void *p) { ((RawPbCbFunc *)p)->state.reset(); }
+static void raw_cb_destroy_dealloc(void *p) {
+    auto *self = (RawPbCbFunc *)p;
+    self->~RawPbCbFunc();
+    ::operator delete(self, sizeof(RawPbCbFunc));
+}
+static int64_t raw_cb_invoke(void *p, void *const *task_pp, const int32_t *et, const int32_t *ec) {
+    (void)task_pp;
+    auto *self = (RawPbCbFunc *)p;
+    if (self && self->state) {
+        self->state->err_type = et ? *et : -1;
+        self->state->err_code = ec ? *ec : -1;
+        bool expected = false;
+        if (self->state->finished.compare_exchange_strong(expected, true)) {
+            dispatch_semaphore_signal(self->state->sem);
+        }
+    }
+    return 1;
+}
+static void *raw_cb_target(void *, const void *) { return nullptr; }
+static void *g_raw_cb_vt[8] = {
+    (void *)raw_cb_nop,
+    (void *)raw_cb_del_nop,
+    (void *)raw_cb_clone,
+    (void *)raw_cb_clone_to,
+    (void *)raw_cb_destroy,
+    (void *)raw_cb_destroy_dealloc,
+    (void *)raw_cb_invoke,
+    (void *)raw_cb_target,
+};
+
+static void raw_task_dtor_cleanup(RawPbCgiTask *t) {
+    void *cb_ptr = *(void **)(t->cb_slot + 24);
+    if (cb_ptr == (void *)t->cb_slot) {
+        void **cvt = *(void ***)cb_ptr;
+        ((void (*)(void *))cvt[4])(cb_ptr);
+    } else if (cb_ptr) {
+        void **cvt = *(void ***)cb_ptr;
+        ((void (*)(void *))cvt[5])(cb_ptr);
+    }
+    *(void **)(t->cb_slot + 24) = nullptr;
+    t->state.reset();
+    t->tag.~basic_string();
+    t->uri.~basic_string();
+}
+static void *raw_task_dtor(void *p) { raw_task_dtor_cleanup((RawPbCgiTask *)p); return p; }
+static void raw_task_del_dtor(void *p) {
+    auto *t = (RawPbCgiTask *)p;
+    raw_task_dtor_cleanup(t);
+    ::operator delete(t, sizeof(RawPbCgiTask));
+}
+static uint64_t raw_task_req2buf(void *p, void *auto_buf, void *a3, uint8_t *out_flag, int32_t *out_a5) {
+    (void)a3;
+    auto *t = (RawPbCgiTask *)p;
+    if (out_flag) *out_flag = 1;
+    if (out_a5) *out_a5 = 1;
+    if (t->state && g_cgi_live.autobuf_write) {
+        using WriteFn = int64_t (*)(void *, const void *, int64_t);
+        ((WriteFn)(uintptr_t)g_cgi_live.autobuf_write)(
+            auto_buf, t->state->req_wire.data(), (int64_t)t->state->req_wire.size());
+    }
+    return 1;
+}
+static uint64_t raw_task_buf2resp(void *p, void *auto_buf) {
+    auto *t = (RawPbCgiTask *)p;
+    if (t->state && g_cgi_live.autobuf_ptr && g_cgi_live.autobuf_len) {
+        using PtrFn = const uint8_t *(*)(void *, int32_t);
+        using LenFn = uint32_t (*)(void *);
+        const uint8_t *ptr = ((PtrFn)(uintptr_t)g_cgi_live.autobuf_ptr)(auto_buf, 0);
+        uint32_t len = ((LenFn)(uintptr_t)g_cgi_live.autobuf_len)(auto_buf);
+        if (ptr && len > 0 && len < (16u << 20)) {
+            t->state->resp_wire.assign(ptr, ptr + len);
+        }
+    }
+    return 1;
+}
+static void *raw_task_getreq(void *p) { return p; }
+static void *raw_task_getresp(void *p) { return p; }
+static void *g_raw_task_vt[6] = {
+    (void *)raw_task_dtor,
+    (void *)raw_task_del_dtor,
+    (void *)raw_task_req2buf,
+    (void *)raw_task_buf2resp,
+    (void *)raw_task_getreq,
+    (void *)raw_task_getresp,
+};
+
+struct CgiConfigRaw {
+    uint64_t cmdid_hi;
+    uint32_t zero0;
+    uint32_t one1;
+    uint64_t cmdid;
+    std::string uri;
+    uint8_t need_auth;
+    uint8_t pad[7];
+};
+
+struct CgiOptsRaw {
+    int32_t retry;
+    int32_t timeout_ms;
+    std::string extra;
+    uint8_t b32;
+    uint8_t p[3];
+    uint64_t u36;
+    uint32_t tail;
+};
+
+static thread_local std::vector<uint8_t> *tls_next_req_wire = nullptr;
+static thread_local std::shared_ptr<RawCgiWaitState> *tls_next_state = nullptr;
+static void *raw_serialize_bridge(void *user_req, CgiConfigRaw *cfg) {
+    (void)user_req;
+    auto *t = (RawPbCgiTask *)::operator new(sizeof(RawPbCgiTask));
+    memset((void *)t, 0, sizeof(RawPbCgiTask));
+    t->vt = g_raw_task_vt;
+    t->flags = 16842752u;
+    new (&t->uri) std::string();
+    new (&t->tag) std::string();
+    new (&t->state) std::shared_ptr<RawCgiWaitState>();
+    if (tls_next_state) t->state = *tls_next_state;
+    using InitFn = void (*)(void *, void *);
+    ((InitFn)(uintptr_t)g_cgi_live.cgi_task_init)(t, cfg);
+    return t;
+}
+
+static bool build_base_request(PbW &out, uint32_t scene = 0) {
+    CgiEngineInfo &ci = g_cgi_live;
+    if (!ci.ok || !ci.get_account_ctx_raw || !ci.get_device_id) return false;
+    using GetCtxRawFn = void *(*)(void);
+    using GetAccInfoFn = void *(*)(void *);
+    using GetUinFn = uint64_t (*)(void *);
+    using GetDevIdFn = void (*)(std::string *, void *); // ARM64 sret in X8
+
+    void *ctx = ((GetCtxRawFn)(uintptr_t)ci.get_account_ctx_raw)();
+    if (!ctx) return false;
+    void **ctx_vt = *(void ***)ctx;
+    void *acc_info = ((GetAccInfoFn)ctx_vt[2])(ctx);
+    uint64_t uin = ((GetUinFn)ctx_vt[4])(ctx);
+    if (!acc_info) return false;
+    int32_t client_ver = *(int32_t *)((uint8_t *)acc_info + 0x60);
+    std::string dev_id;
+    // ARM64: X8 sret struct return requires matching prototype! Notice sub_3F630FC takes X8=sret, X0=info!
+    // Use asm/C function returning non-trivial std::string by value so Clang passes &dev_id in X8 and info in X0:
+    using GetDevIdByValFn = std::string (*)(void *);
+    dev_id = ((GetDevIdByValFn)(uintptr_t)ci.get_device_id)(acc_info);
+    const std::string &dev_type = *(const std::string *)((const uint8_t *)acc_info + 0x88);
+
+    uint8_t sess_zero = 0;
+    out.bytes(1, &sess_zero, 1);
+    out.u64(2, uin);
+    out.bytes(3, dev_id.data(), dev_id.size());
+    out.i32(4, client_ver);
+    out.bytes(5, dev_type.data(), dev_type.size());
+    out.u32(6, scene);
+    return true;
+}
+
+static uint64_t query_self_uin(std::string *dev_type_out = nullptr, int32_t *ver_out = nullptr) {
+    CgiEngineInfo ce = resolve_cgi_engine();
+    if (!ce.ok || !ce.get_account_ctx_raw) return 0;
+    __block uint64_t uin = 0;
+    on_main(^{
+        using GetCtxRawFn = void *(*)(void);
+        using GetAccInfoFn = void *(*)(void *);
+        using GetUinFn = uint64_t (*)(void *);
+        void *ctx = ((GetCtxRawFn)(uintptr_t)ce.get_account_ctx_raw)();
+        if (!ctx) return;
+        void **ctx_vt = *(void ***)ctx;
+        uin = ((GetUinFn)ctx_vt[4])(ctx);
+        void *acc_info = ((GetAccInfoFn)ctx_vt[2])(ctx);
+        if (acc_info) {
+            if (ver_out) *ver_out = *(int32_t *)((uint8_t *)acc_info + 0x60);
+            if (dev_type_out) *dev_type_out = *(const std::string *)((const uint8_t *)acc_info + 0x88);
+        }
+    });
+    return uin;
+}
+
+static std::string query_self_wxid() {
+    CgiEngineInfo ce = resolve_cgi_engine();
+    if (!ce.ok || !ce.get_account_ctx_raw) return "";
+    __block std::string wxid;
+    on_main(^{
+        using GetCtxRawFn = void *(*)(void);
+        using GetSelfWxidFn = const std::string *(*)(void *);
+        void *ctx = ((GetCtxRawFn)(uintptr_t)ce.get_account_ctx_raw)();
+        if (!ctx) return;
+        void **ctx_vt = *(void ***)ctx;
+        if (!ctx_vt || !ctx_vt[5]) return;
+        const std::string *sp = ((GetSelfWxidFn)ctx_vt[5])(ctx);
+        if (sp && (uintptr_t)sp > 0x10000) wxid = *sp;
+    });
+    return wxid;
+}
+
+// 发送通用 Protobuf CGI（自动前置 field 1 BaseRequest 当 with_basereq=true）
+static RawCgiResult wx_send_raw_cgi(const char *uri, uint64_t cmdid,
+                                    const std::vector<uint8_t> &body_no_basereq,
+                                    bool with_basereq = true, uint32_t scene = 0,
+                                    int timeout_ms = 25000) {
+    RawCgiResult res = {};
+    CgiEngineInfo ce = resolve_cgi_engine();
+    g_cgi_live = ce;
+    if (!ce.ok) {
+        snprintf(res.err, sizeof res.err, "%s", ce.err[0] ? ce.err : "cgi engine unresolved");
+        return res;
+    }
+    auto st = std::make_shared<RawCgiWaitState>();
+    st->sem = dispatch_semaphore_create(0);
+
+    __block RawCgiResult submit = {};
+    __block uint32_t tid = 0;
+    on_main(^{
+        using GetCtxRawFn = void *(*)(void);
+        using GetCgiCliFn = void *(*)(void *);
+        void *ctx = ((GetCtxRawFn)(uintptr_t)ce.get_account_ctx_raw)();
+        if (!ctx) { snprintf(submit.err, sizeof submit.err, "AccountContext is null (not logged in?)"); return; }
+        void **ctx_vt = *(void ***)ctx;
+        void *cgi_cli = ((GetCgiCliFn)ctx_vt[3])(ctx);
+        if (!cgi_cli) { snprintf(submit.err, sizeof submit.err, "CgiClient is null"); return; }
+
+        PbW full;
+        if (with_basereq) {
+            PbW base;
+            if (!build_base_request(base, scene)) {
+                snprintf(submit.err, sizeof submit.err, "build_base_request failed");
+                return;
+            }
+            full.msg(1, base);
+        }
+        full.b.insert(full.b.end(), body_no_basereq.begin(), body_no_basereq.end());
+        st->req_wire = std::move(full.b);
+
+        CgiConfigRaw cfg = {};
+        cfg.cmdid_hi = cmdid;
+        cfg.zero0 = 0;
+        cfg.one1 = 1;
+        cfg.cmdid = cmdid;
+        cfg.uri = uri;
+        cfg.need_auth = 1;
+
+        std::string empty_tag;
+        CgiOptsRaw opts = {};
+        opts.retry = 0;
+        opts.timeout_ms = timeout_ms;
+
+        auto *cb_obj = (RawPbCbFunc *)::operator new(sizeof(RawPbCbFunc));
+        new (cb_obj) RawPbCbFunc{g_raw_cb_vt, st};
+        uint64_t cb_std_fn[4] = {0, 0, 0, (uint64_t)(uintptr_t)cb_obj};
+
+        std::shared_ptr<RawCgiWaitState> st_copy = st;
+        tls_next_state = &st_copy;
+        using SendCgiCoreFn = uint32_t (*)(void *, void *, void *, void *, void *, void *, void *);
+        tid = ((SendCgiCoreFn)(uintptr_t)ce.send_cgi_core)(
+            cgi_cli, NULL, &cfg, &empty_tag, &opts, cb_std_fn, (void *)raw_serialize_bridge);
+        tls_next_state = nullptr;
+        submit.ok = (tid != 0);
+        if (!submit.ok) snprintf(submit.err, sizeof submit.err, "SendCgiCore returned 0");
+    });
+
+    if (!submit.ok) {
+        snprintf(res.err, sizeof res.err, "%s", submit.err[0] ? submit.err : "main queue timeout");
+        return res;
+    }
+    long w = dispatch_semaphore_wait(st->sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * 1000000LL));
+    if (w != 0) {
+        snprintf(res.err, sizeof res.err, "cgi timeout after %dms (task_id=%u)", timeout_ms, tid);
+        res.task_id = tid;
+        return res;
+    }
+    res.task_id = tid;
+    res.err_type = st->err_type;
+    res.err_code = st->err_code;
+    res.resp_bytes = std::move(st->resp_wire);
+    if (res.err_type == 0 && res.err_code == 0 && !res.resp_bytes.empty()) {
+        pb_parse_base_resp(res.resp_bytes.data(), res.resp_bytes.size(), &res.base_ret, &res.base_err);
+    } else if (res.err_type == 0 && res.err_code == 0) {
+        res.base_ret = 0;
+    } else {
+        res.base_ret = res.err_code;
+    }
+    res.ok = (res.err_type == 0 && res.err_code == 0 && res.base_ret == 0);
+    if (!res.ok) {
+        snprintf(res.err, sizeof res.err, "cgi errType=%d errCode=%d ret=%d %s",
+                 res.err_type, res.err_code, res.base_ret, res.base_err.c_str());
+    }
+    return res;
+}
+
+static bool ju64(const char *js, const char *key, uint64_t *out) {
+    const char *p = json_find(js, key);
+    if (!p) return false;
+    if (*p == '"') p++;
+    if (*p < '0' || *p > '9') return false;
+    *out = strtoull(p, NULL, 10);
+    return true;
+}
+
+static int fmt_cgi_result(const RawCgiResult &r, char *data, int n, int *code, const char *extra_json = NULL) {
+    *code = r.ok ? 0 : 4;
+    std::string sum;
+    if (!r.resp_bytes.empty()) pb_summarize_json(r.resp_bytes.data(), r.resp_bytes.size(), sum);
+    else sum = "{}";
+    std::string b64 = base64_encode(r.resp_bytes.data(), r.resp_bytes.size());
+    char esc_err[256] = {0}, esc_berr[256] = {0};
+    jesc(r.err, esc_err, sizeof esc_err);
+    jesc(r.base_err.c_str(), esc_berr, sizeof esc_berr);
+    return snprintf(data, n,
+        "{\"ok\":%s,\"task_id\":%u,\"err_type\":%d,\"err_code\":%d,\"ret\":%d,"
+        "\"base_err\":\"%s\",\"error\":\"%s\",\"parsed\":%s,\"resp_b64\":\"%s\"%s%s}",
+        r.ok ? "true" : "false", r.task_id, r.err_type, r.err_code, r.base_ret,
+        esc_berr, esc_err, sum.c_str(), b64.c_str(),
+        extra_json ? "," : "", extra_json ? extra_json : "");
+}
+
+// ── Batch 1 Ops: rawcgi, revoke, pat ──
+static int op_rawcgi(const char *js, char *data, int n, int *code) {
+    char uri[256] = {0};
+    static char b64_buf[32768];
+    b64_buf[0] = 0;
+    if (!jstr(js, "uri", uri, sizeof uri) || !uri[0]) {
+        *code = 1; return snprintf(data, n, "{\"error\":\"missing uri\"}");
+    }
+    uint64_t cmdid = 0;
+    ju64(js, "cmdid", &cmdid);
+    if (!cmdid) cmdid = resolve_cgi_cmdid_by_uri(uri, 0);
+    if (!cmdid) {
+        *code = 1; return snprintf(data, n, "{\"error\":\"missing/unknown cmdid\"}");
+    }
+    jstr(js, "req_b64", b64_buf, sizeof b64_buf);
+    int with_base = 1; jint(js, "with_basereq", &with_base);
+    int scene = 0; jint(js, "scene", &scene);
+    std::vector<uint8_t> payload = base64_decode(b64_buf);
+    RawCgiResult r = wx_send_raw_cgi(uri, cmdid, payload, with_base != 0, (uint32_t)scene);
+    return fmt_cgi_result(r, data, n, code);
+}
+
+static int op_pat(const char *js, char *data, int n, int *code) {
+    char chat[256] = {0}, target[256] = {0}, from[256] = {0}, client_id[256] = {0};
+    jstr(js, "chat", chat, sizeof chat);
+    jstr(js, "patted", target, sizeof target);
+    if (!target[0]) jstr(js, "to", target, sizeof target);
+    if (!target[0]) jstr(js, "wxid", target, sizeof target);
+    jstr(js, "from", from, sizeof from);
+    jstr(js, "client_msg_id", client_id, sizeof client_id);
+    if (!from[0]) {
+        std::string sw = query_self_wxid();
+        if (!sw.empty()) snprintf(from, sizeof from, "%s", sw.c_str());
+    }
+    if (!chat[0] && target[0]) snprintf(chat, sizeof chat, "%s", target);
+    if (!chat[0] || !target[0]) {
+        *code = 1; return snprintf(data, n, "{\"error\":\"missing chat/patted wxid\"}");
+    }
+    if (!client_id[0]) {
+        snprintf(client_id, sizeof client_id, "%s_%s_%ld", from[0] ? from : "pat", target, (long)time(NULL));
+    }
+    int scene = strstr(chat, "@chatroom") ? 1 : 0;
+    jint(js, "scene", &scene);
+
+    PbW w;
+    w.str(2, from);
+    w.str(3, chat);
+    w.str(4, target);
+    w.str(5, client_id);
+    w.u32(6, (uint32_t)scene);
+    uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/sendpat", 849);
+    RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/sendpat", cmdid, w.b, true, (uint32_t)scene);
+    return fmt_cgi_result(r, data, n, code);
+}
+
+static int op_revoke(const char *js, char *data, int n, int *code) {
+    char chat[256] = {0}, from[256] = {0}, client_id[256] = {0};
+    jstr(js, "chat", chat, sizeof chat);
+    if (!chat[0]) jstr(js, "to", chat, sizeof chat);
+    jstr(js, "from", from, sizeof from);
+    jstr(js, "client_msg_id", client_id, sizeof client_id);
+    if (!from[0]) {
+        std::string sw = query_self_wxid();
+        if (!sw.empty()) snprintf(from, sizeof from, "%s", sw.c_str());
+    }
+    uint64_t svr_id = 0, local_id = 0, create_time = 0;
+    ju64(js, "svr_msg_id", &svr_id);
+    if (!svr_id) ju64(js, "new_msg_id", &svr_id);
+    ju64(js, "local_id", &local_id);
+    ju64(js, "create_time", &create_time);
+    int use_batch = 1; jint(js, "batch", &use_batch);
+    int scene = strstr(chat, "@chatroom") ? 1 : 0;
+    jint(js, "scene", &scene);
+    if (!chat[0] || !svr_id) {
+        *code = 1; return snprintf(data, n, "{\"error\":\"missing chat or svr_msg_id\"}");
+    }
+    if (!create_time) create_time = (uint64_t)time(NULL);
+    if (!client_id[0]) snprintf(client_id, sizeof client_id, "%llu", (unsigned long long)create_time);
+
+    if (use_batch) {
+        PbW item;
+        item.u64(1, svr_id);
+        item.str(2, client_id);
+        item.u32(3, (uint32_t)create_time);
+        item.u32(4, (uint32_t)local_id);
+        item.u32(5, 0);
+
+        PbW w;
+        w.str(2, from);
+        w.str(3, chat);
+        w.u32(4, (uint32_t)scene);
+        w.u64(5, (uint64_t)time(NULL));
+        w.msg(6, item);
+        uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/batchrevokemsg", 24609);
+        RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/batchrevokemsg", cmdid, w.b, true, (uint32_t)scene);
+        return fmt_cgi_result(r, data, n, code);
+    } else {
+        PbW w;
+        w.str(2, client_id);
+        w.u32(3, (uint32_t)create_time);
+        w.u32(4, (uint32_t)create_time);
+        w.u32(5, 0);
+        w.str(6, from);
+        w.str(7, chat);
+        w.u32(8, (uint32_t)local_id);
+        w.u64(9, svr_id);
+        uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/revokemsg", 594);
+        RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/revokemsg", cmdid, w.b, true, (uint32_t)scene);
+        return fmt_cgi_result(r, data, n, code);
+    }
+}
+
+// ── Batch 2 Helpers & Ops: Friends / Contacts / Oplog / ChatRoom ──
+static void pb_sk_str(PbW &w, uint32_t field, const std::string &s) {
+    PbW sub;
+    sub.str(1, s);
+    w.msg(field, sub);
+}
+
+static void pb_sk_buf(PbW &w, uint32_t field, const void *p, size_t n) {
+    PbW sub;
+    sub.u32(1, (uint32_t)n);
+    if (n) sub.bytes(2, p, n);
+    w.msg(field, sub);
+}
+
+static void jstr_list(const char *js, const char *key, std::vector<std::string> &out) {
+    out.clear();
+    const char *p = json_find(js, key);
+    if (!p) return;
+    if (*p == '[') {
+        p++;
+        while (*p && *p != ']') {
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',') p++;
+            if (*p == '"') {
+                p++;
+                std::string cur;
+                while (*p && *p != '"') {
+                    if (*p == '\\' && p[1]) {
+                        p++;
+                        cur.push_back(*p++);
+                    } else {
+                        cur.push_back(*p++);
+                    }
+                }
+                if (*p == '"') p++;
+                if (!cur.empty()) out.push_back(cur);
+            } else if (*p == ']') {
+                break;
+            } else {
+                p++;
+            }
+        }
+        return;
+    }
+    char single[4096] = {0};
+    if (jstr(js, key, single, sizeof single) && single[0]) {
+        const char *cur = single;
+        while (*cur) {
+            const char *comma = strchr(cur, ',');
+            size_t len = comma ? (size_t)(comma - cur) : strlen(cur);
+            while (len && (*cur == ' ' || *cur == '\t')) { cur++; len--; }
+            while (len && (cur[len - 1] == ' ' || cur[len - 1] == '\t')) len--;
+            if (len) out.emplace_back(cur, len);
+            if (!comma) break;
+            cur = comma + 1;
+        }
+    }
+}
+
+static int op_verifyuser(const char *js, char *data, int n, int *code) {
+    char wxid[256] = {0}, ticket[1024] = {0}, antispam[1024] = {0}, content[512] = {0};
+    char chatroom[256] = {0}, src_user[256] = {0}, src_nick[256] = {0}, action[32] = {0};
+    jstr(js, "wxid", wxid, sizeof wxid);
+    if (!wxid[0]) jstr(js, "to", wxid, sizeof wxid);
+    if (!wxid[0]) jstr(js, "value", wxid, sizeof wxid);
+    jstr(js, "ticket", ticket, sizeof ticket);
+    if (!ticket[0]) jstr(js, "v4", ticket, sizeof ticket);
+    if (!ticket[0]) jstr(js, "verify_user_ticket", ticket, sizeof ticket);
+    jstr(js, "antispam_ticket", antispam, sizeof antispam);
+    jstr(js, "content", content, sizeof content);
+    if (!content[0]) jstr(js, "hello", content, sizeof content);
+    jstr(js, "chatroom", chatroom, sizeof chatroom);
+    if (!chatroom[0]) jstr(js, "chat_room_username", chatroom, sizeof chatroom);
+    jstr(js, "source_username", src_user, sizeof src_user);
+    jstr(js, "source_nickname", src_nick, sizeof src_nick);
+    jstr(js, "action", action, sizeof action);
+
+    if (!wxid[0]) {
+        *code = 1; return snprintf(data, n, "{\"error\":\"missing wxid/value\"}");
+    }
+    int opcode = 2;
+    if (!strcmp(action, "add")) opcode = 1;
+    else if (!strcmp(action, "request")) opcode = 2;
+    else if (!strcmp(action, "accept")) opcode = 3;
+    else if (!strcmp(action, "reject")) opcode = 4;
+    jint(js, "opcode", &opcode);
+
+    int scene = chatroom[0] ? 14 : 3;
+    jint(js, "scene", &scene);
+    int sub_scene = 0; jint(js, "sub_scene", &sub_scene);
+    int friend_flag = 0; bool has_flag = jint(js, "friend_flag", &friend_flag);
+    int need_confirm = 0; bool has_nc = jint(js, "need_confirm", &need_confirm);
+
+    PbW vu;
+    vu.str(1, wxid);
+    if (ticket[0]) vu.str(2, ticket);
+    if (antispam[0]) vu.str(3, antispam);
+    if (has_flag) vu.u32(4, (uint32_t)friend_flag);
+    if (chatroom[0]) vu.str(5, chatroom);
+    if (src_user[0]) vu.str(6, src_user);
+    if (src_nick[0]) vu.str(7, src_nick);
+    if (sub_scene) vu.u32(13, (uint32_t)sub_scene);
+
+    PbW packed_scene;
+    packed_scene.varint((uint32_t)scene);
+
+    PbW w;
+    w.u32(2, (uint32_t)opcode);
+    w.u32(3, 1);
+    w.msg(4, vu);
+    w.str(5, content);
+    w.u32(6, 1);
+    w.bytes(7, packed_scene.b.data(), packed_scene.b.size());
+    w.u32(8, 0);
+    if (has_nc) w.u32(12, (uint32_t)need_confirm);
+
+    uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/verifyuser", 137);
+    RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/verifyuser", cmdid, w.b, true, (uint32_t)scene);
+    return fmt_cgi_result(r, data, n, code);
+}
+
+static int send_single_oplog(int32_t cmd_id, const std::vector<uint8_t> &payload, char *data, int n, int *code) {
+    PbW cmd_item;
+    cmd_item.i32(1, cmd_id);
+    pb_sk_buf(cmd_item, 2, payload.data(), payload.size());
+
+    PbW cmd_list;
+    cmd_list.u32(1, 1);
+    cmd_list.msg(2, cmd_item);
+
+    PbW req;
+    req.msg(1, cmd_list); // OplogRequest has NO BaseRequest
+
+    uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/oplog", 681);
+    RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/oplog", cmdid, req.b, false, 0);
+    return fmt_cgi_result(r, data, n, code);
+}
+
+static int op_oplog(const char *js, char *data, int n, int *code) {
+    char action[64] = {0};
+    jstr(js, "action", action, sizeof action);
+    int cmd_id = 0;
+    jint(js, "cmd_id", &cmd_id);
+
+    if (!strcmp(action, "delete_contact") || !strcmp(action, "del_contact") || cmd_id == 7) {
+        char wxid[256] = {0};
+        jstr(js, "wxid", wxid, sizeof wxid);
+        if (!wxid[0]) jstr(js, "to", wxid, sizeof wxid);
+        if (!wxid[0]) jstr(js, "user", wxid, sizeof wxid);
+        if (!wxid[0]) { *code = 1; return snprintf(data, n, "{\"error\":\"missing wxid\"}"); }
+        PbW p;
+        pb_sk_str(p, 1, wxid);
+        return send_single_oplog(7, p.b, data, n, code);
+    }
+    if (!strcmp(action, "mod_chatroom_topic") || cmd_id == 27) {
+        char room[256] = {0}, topic[512] = {0};
+        jstr(js, "chatroom", room, sizeof room);
+        if (!room[0]) jstr(js, "chat", room, sizeof room);
+        jstr(js, "topic", topic, sizeof topic);
+        if (!topic[0]) jstr(js, "name", topic, sizeof topic);
+        if (!room[0]) { *code = 1; return snprintf(data, n, "{\"error\":\"missing chatroom\"}"); }
+        PbW p;
+        pb_sk_str(p, 1, room);
+        pb_sk_str(p, 2, topic);
+        return send_single_oplog(27, p.b, data, n, code);
+    }
+    if (!strcmp(action, "mod_chatroom_displayname") || cmd_id == 48) {
+        char room[256] = {0}, wxid[256] = {0}, disp[256] = {0};
+        jstr(js, "chatroom", room, sizeof room);
+        if (!room[0]) jstr(js, "chat", room, sizeof room);
+        jstr(js, "wxid", wxid, sizeof wxid);
+        if (!wxid[0]) jstr(js, "user", wxid, sizeof wxid);
+        jstr(js, "display_name", disp, sizeof disp);
+        if (!disp[0]) jstr(js, "nickname", disp, sizeof disp);
+        if (!room[0] || !wxid[0]) {
+            *code = 1; return snprintf(data, n, "{\"error\":\"missing chatroom/wxid\"}");
+        }
+        PbW p;
+        p.str(1, room);
+        p.str(2, wxid);
+        p.str(3, disp);
+        return send_single_oplog(48, p.b, data, n, code);
+    }
+    if (cmd_id > 0) {
+        static char b64[32768];
+        b64[0] = 0;
+        jstr(js, "cmd_buf_b64", b64, sizeof b64);
+        std::vector<uint8_t> raw = base64_decode(b64);
+        return send_single_oplog((int32_t)cmd_id, raw, data, n, code);
+    }
+    *code = 1;
+    return snprintf(data, n, "{\"error\":\"unknown oplog action/cmd_id\"}");
+}
+
+static int op_search_contact(const char *js, char *data, int n, int *code) {
+    char query[256] = {0};
+    jstr(js, "query", query, sizeof query);
+    if (!query[0]) jstr(js, "wxid", query, sizeof query);
+    if (!query[0]) jstr(js, "user", query, sizeof query);
+    if (!query[0]) { *code = 1; return snprintf(data, n, "{\"error\":\"missing query/wxid\"}"); }
+    int opcode = 0; jint(js, "op_code", &opcode);
+    int from_scene = 1; jint(js, "from_scene", &from_scene);
+
+    PbW w;
+    pb_sk_str(w, 2, query);
+    w.u32(3, (uint32_t)opcode);
+    w.u32(5, (uint32_t)from_scene);
+    uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/searchcontact", 106);
+    RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/searchcontact", cmdid, w.b, true, 0);
+    return fmt_cgi_result(r, data, n, code);
+}
+
+static int op_get_contact(const char *js, char *data, int n, int *code) {
+    std::vector<std::string> wxids;
+    jstr_list(js, "wxids", wxids);
+    if (wxids.empty()) jstr_list(js, "wxid", wxids);
+    if (wxids.empty()) jstr_list(js, "user", wxids);
+    if (wxids.empty()) { *code = 1; return snprintf(data, n, "{\"error\":\"missing wxid/wxids\"}"); }
+
+    char ticket[1024] = {0}, room[256] = {0};
+    jstr(js, "ticket", ticket, sizeof ticket);
+    jstr(js, "chatroom", room, sizeof room);
+    int scene = 0; jint(js, "scene", &scene);
+
+    PbW w;
+    w.u32(2, (uint32_t)wxids.size());
+    for (const auto &u : wxids) pb_sk_str(w, 3, u);
+    if (ticket[0]) {
+        w.u32(4, 1);
+        pb_sk_str(w, 5, ticket);
+    } else {
+        w.u32(4, 0);
+    }
+    if (scene) w.u32(6, (uint32_t)scene);
+    if (room[0]) pb_sk_str(w, 7, room);
+
+    uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/getcontact", 182);
+    RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/getcontact", cmdid, w.b, true, 0);
+    return fmt_cgi_result(r, data, n, code);
+}
+
+static int op_chatroom(const char *js, char *data, int n, int *code) {
+    char action[64] = {0}, room[256] = {0};
+    jstr(js, "action", action, sizeof action);
+    jstr(js, "chatroom", room, sizeof room);
+    if (!room[0]) jstr(js, "chat", room, sizeof room);
+    if (!room[0]) jstr(js, "room_name", room, sizeof room);
+
+    std::vector<std::string> members;
+    jstr_list(js, "members", members);
+    if (members.empty()) jstr_list(js, "wxids", members);
+    if (members.empty()) jstr_list(js, "wxid", members);
+
+    if (!strcmp(action, "create")) {
+        if (members.empty()) { *code = 1; return snprintf(data, n, "{\"error\":\"missing members\"}"); }
+        char topic[256] = {0}; jstr(js, "topic", topic, sizeof topic);
+        PbW w;
+        pb_sk_str(w, 2, topic);
+        w.u32(3, (uint32_t)members.size());
+        for (const auto &m : members) {
+            PbW mr; pb_sk_str(mr, 1, m);
+            w.msg(4, mr);
+        }
+        uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/createchatroom", 119);
+        RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/createchatroom", cmdid, w.b, true, 0);
+        return fmt_cgi_result(r, data, n, code);
+    }
+    if (!strcmp(action, "add_member") || !strcmp(action, "add")) {
+        if (!room[0] || members.empty()) { *code = 1; return snprintf(data, n, "{\"error\":\"missing chatroom/members\"}"); }
+        PbW w;
+        w.u32(2, (uint32_t)members.size());
+        for (const auto &m : members) {
+            PbW mr; pb_sk_str(mr, 1, m);
+            w.msg(3, mr);
+        }
+        pb_sk_str(w, 4, room);
+        uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/addchatroommember", 120);
+        RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/addchatroommember", cmdid, w.b, true, 0);
+        return fmt_cgi_result(r, data, n, code);
+    }
+    if (!strcmp(action, "invite_member") || !strcmp(action, "invite")) {
+        if (!room[0] || members.empty()) { *code = 1; return snprintf(data, n, "{\"error\":\"missing chatroom/members\"}"); }
+        int iscene = 0; jint(js, "invite_scene", &iscene);
+        char reason[512] = {0}; jstr(js, "reason", reason, sizeof reason);
+        PbW w;
+        w.u32(2, (uint32_t)members.size());
+        for (const auto &m : members) {
+            PbW mr; pb_sk_str(mr, 1, m);
+            w.msg(3, mr);
+        }
+        pb_sk_str(w, 4, room);
+        w.u32(5, (uint32_t)iscene);
+        if (reason[0]) w.str(6, reason);
+        uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/invitechatroommember", 610);
+        RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/invitechatroommember", cmdid, w.b, true, 0);
+        return fmt_cgi_result(r, data, n, code);
+    }
+    if (!strcmp(action, "del_member") || !strcmp(action, "kick") || !strcmp(action, "del")) {
+        if (!room[0] || members.empty()) { *code = 1; return snprintf(data, n, "{\"error\":\"missing chatroom/members\"}"); }
+        int scene = 0; jint(js, "scene", &scene);
+        PbW w;
+        w.u32(2, (uint32_t)members.size());
+        for (const auto &m : members) {
+            PbW dmr; pb_sk_str(dmr, 1, m);
+            w.msg(3, dmr);
+        }
+        w.str(4, room);
+        w.u32(5, (uint32_t)scene);
+        uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/delchatroommember", 179);
+        RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/delchatroommember", cmdid, w.b, true, (uint32_t)scene);
+        return fmt_cgi_result(r, data, n, code);
+    }
+    if (!strcmp(action, "approve")) {
+        char ticket[1024] = {0}, inviter[256] = {0};
+        jstr(js, "ticket", ticket, sizeof ticket);
+        jstr(js, "inviter", inviter, sizeof inviter);
+        if (!inviter[0]) jstr(js, "inviter_username", inviter, sizeof inviter);
+        if (!room[0] || !ticket[0]) { *code = 1; return snprintf(data, n, "{\"error\":\"missing chatroom/ticket\"}"); }
+        PbW w;
+        w.str(1, room); // ApproveAddChatRoomMemberRequest has NO BaseRequest
+        w.str(2, ticket);
+        if (inviter[0]) w.str(3, inviter);
+        for (const auto &m : members) w.str(4, m);
+        uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/approveaddchatroommember", 774);
+        RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/approveaddchatroommember", cmdid, w.b, false, 0);
+        return fmt_cgi_result(r, data, n, code);
+    }
+    if (!strcmp(action, "set_announcement") || !strcmp(action, "announcement")) {
+        if (!room[0]) { *code = 1; return snprintf(data, n, "{\"error\":\"missing chatroom\"}"); }
+        char text[2048] = {0}, xml[2048] = {0};
+        jstr(js, "announcement", text, sizeof text);
+        if (!text[0]) jstr(js, "content", text, sizeof text);
+        if (!text[0]) jstr(js, "text", text, sizeof text);
+        jstr(js, "xml_content", xml, sizeof xml);
+        int flag = 1; jint(js, "flag", &flag);
+        int save = 1; jint(js, "is_save", &save);
+        PbW w;
+        w.str(2, room);
+        w.str(3, text);
+        w.u32(4, (uint32_t)flag);
+        if (xml[0]) w.str(5, xml);
+        w.u32(6, (uint32_t)save);
+        uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/setchatroomannouncement", 993);
+        RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/setchatroomannouncement", cmdid, w.b, true, 0);
+        return fmt_cgi_result(r, data, n, code);
+    }
+    if (!strcmp(action, "mod_topic") || !strcmp(action, "topic")) {
+        char topic[512] = {0}; jstr(js, "topic", topic, sizeof topic);
+        if (!topic[0]) jstr(js, "name", topic, sizeof topic);
+        if (!room[0]) { *code = 1; return snprintf(data, n, "{\"error\":\"missing chatroom\"}"); }
+        PbW p;
+        pb_sk_str(p, 1, room);
+        pb_sk_str(p, 2, topic);
+        return send_single_oplog(27, p.b, data, n, code);
+    }
+    if (!strcmp(action, "mod_displayname") || !strcmp(action, "displayname")) {
+        char wxid[256] = {0}, disp[256] = {0};
+        jstr(js, "wxid", wxid, sizeof wxid);
+        jstr(js, "display_name", disp, sizeof disp);
+        if (!disp[0]) jstr(js, "nickname", disp, sizeof disp);
+        if (!room[0] || !wxid[0]) { *code = 1; return snprintf(data, n, "{\"error\":\"missing chatroom/wxid\"}"); }
+        PbW p;
+        p.str(1, room);
+        p.str(2, wxid);
+        p.str(3, disp);
+        return send_single_oplog(48, p.b, data, n, code);
+    }
+    if (!strcmp(action, "detail") || !strcmp(action, "info") || !strcmp(action, "info_detail")) {
+        if (!room[0]) { *code = 1; return snprintf(data, n, "{\"error\":\"missing chatroom\"}"); }
+        PbW w;
+        w.str(2, room);
+        uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/getchatroominfodetail", 223);
+        RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/getchatroominfodetail", cmdid, w.b, true, 0);
+        return fmt_cgi_result(r, data, n, code);
+    }
+    *code = 1;
+    return snprintf(data, n, "{\"error\":\"unknown chatroom action\"}");
+}
+
+// ── Batch 3 Ops: SNS (Moments) & Finder / Biz ──
+static std::string xml_escape(const char *s) {
+    std::string out;
+    for (; *s; s++) {
+        switch (*s) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            case '\'': out += "&apos;"; break;
+            default: out.push_back(*s);
+        }
+    }
+    return out;
+}
+
+static int op_sns_post(const char *js, char *data, int n, int *code) {
+    static char xml_buf[32768];
+    static char text_buf[16384];
+    char title[512] = {0}, url[2048] = {0}, username[256] = {0}, client_id[256] = {0};
+    xml_buf[0] = 0;
+    text_buf[0] = 0;
+    jstr(js, "xml", xml_buf, sizeof xml_buf);
+    jstr(js, "text", text_buf, sizeof text_buf);
+    if (!text_buf[0]) jstr(js, "content", text_buf, sizeof text_buf);
+    if (!text_buf[0]) jstr(js, "desc", text_buf, sizeof text_buf);
+    jstr(js, "title", title, sizeof title);
+    jstr(js, "url", url, sizeof url);
+    if (!url[0]) jstr(js, "content_url", url, sizeof url);
+    jstr(js, "username", username, sizeof username);
+    if (!username[0]) jstr(js, "from", username, sizeof username);
+    if (!username[0]) {
+        std::string sw = query_self_wxid();
+        if (!sw.empty()) snprintf(username, sizeof username, "%s", sw.c_str());
+    }
+    jstr(js, "client_id", client_id, sizeof client_id);
+    int privacy = 0; jint(js, "privacy", &privacy);
+    int sync_flag = 0; jint(js, "sync_flag", &sync_flag);
+    uint64_t ts = (uint64_t)time(NULL);
+    if (!client_id[0]) {
+        snprintf(client_id, sizeof client_id, "wxagent_sns_%llu", (unsigned long long)ts);
+    }
+
+    std::string xml_str;
+    if (xml_buf[0]) {
+        xml_str = xml_buf;
+    } else if (text_buf[0] || url[0]) {
+        int cstyle = url[0] ? 3 : 2;
+        char cstyle_s[16], ts_s[32], priv_s[16];
+        snprintf(cstyle_s, sizeof cstyle_s, "%d", cstyle);
+        snprintf(ts_s, sizeof ts_s, "%llu", (unsigned long long)ts);
+        snprintf(priv_s, sizeof priv_s, "%d", privacy ? 1 : 0);
+        xml_str = "<TimelineObject><id>0</id><username>" + xml_escape(username) + "</username>"
+                  "<createTime>" + std::string(ts_s) + "</createTime>"
+                  "<contentDesc>" + xml_escape(text_buf) + "</contentDesc>"
+                  "<contentDescShowType>0</contentDescShowType><contentDescScene>3</contentDescScene>"
+                  "<private>" + std::string(priv_s) + "</private><sightFolded>0</sightFolded><showFlag>0</showFlag>"
+                  "<ContentObject><contentStyle>" + std::string(cstyle_s) + "</contentStyle>"
+                  "<title>" + xml_escape(title) + "</title>"
+                  "<description>" + xml_escape(text_buf) + "</description>";
+        if (url[0]) xml_str += "<contentUrl>" + xml_escape(url) + "</contentUrl>";
+        xml_str += "</ContentObject></TimelineObject>";
+    } else {
+        *code = 1; return snprintf(data, n, "{\"error\":\"missing text/content/xml\"}");
+    }
+
+    std::vector<std::string> with_users;
+    jstr_list(js, "with_users", with_users);
+
+    PbW w;
+    pb_sk_buf(w, 2, xml_str.data(), xml_str.size());
+    w.u32(3, (uint32_t)with_users.size());
+    for (const auto &u : with_users) pb_sk_str(w, 4, u);
+    w.u32(5, (uint32_t)privacy);
+    w.u32(6, (uint32_t)sync_flag);
+    w.str(7, client_id);
+    w.u32(8, 0);
+
+    uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/mmsnspost", 209);
+    RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/mmsnspost", cmdid, w.b, true, 0);
+    return fmt_cgi_result(r, data, n, code);
+}
+
+static int op_sns_comment(const char *js, char *data, int n, int *code) {
+    uint64_t sns_id = 0, parent_id = 0, reply_cid = 0;
+    ju64(js, "id", &sns_id);
+    if (!sns_id) ju64(js, "sns_id", &sns_id);
+    ju64(js, "parent_id", &parent_id);
+    if (!parent_id) parent_id = sns_id;
+    ju64(js, "reply_comment_id", &reply_cid);
+    if (!sns_id) { *code = 1; return snprintf(data, n, "{\"error\":\"missing sns id\"}"); }
+
+    char action[32] = {0}, content[2048] = {0}, from_u[256] = {0}, to_u[256] = {0};
+    char from_nick[256] = {0}, to_nick[256] = {0}, client_id[256] = {0};
+    jstr(js, "action", action, sizeof action);
+    jstr(js, "content", content, sizeof content);
+    if (!content[0]) jstr(js, "text", content, sizeof content);
+    jstr(js, "from", from_u, sizeof from_u);
+    if (!from_u[0]) jstr(js, "from_username", from_u, sizeof from_u);
+    if (!from_u[0]) {
+        std::string sw = query_self_wxid();
+        if (!sw.empty()) snprintf(from_u, sizeof from_u, "%s", sw.c_str());
+    }
+    jstr(js, "to", to_u, sizeof to_u);
+    if (!to_u[0]) jstr(js, "to_username", to_u, sizeof to_u);
+    jstr(js, "from_nickname", from_nick, sizeof from_nick);
+    jstr(js, "to_nickname", to_nick, sizeof to_nick);
+    jstr(js, "client_id", client_id, sizeof client_id);
+
+    int type = 1;
+    if (!strcmp(action, "comment") || content[0]) type = 2;
+    else if (!strcmp(action, "like")) type = 1;
+    jint(js, "type", &type);
+    int source = 0; jint(js, "source", &source);
+    if (type == 2 && !content[0]) {
+        *code = 1; return snprintf(data, n, "{\"error\":\"missing comment content\"}");
+    }
+    uint32_t now_ts = (uint32_t)time(NULL);
+    if (!client_id[0]) {
+        snprintf(client_id, sizeof client_id, "wxagent_cm_%llu_%u", (unsigned long long)sns_id, now_ts);
+    }
+
+    PbW act;
+    if (from_u[0]) act.str(1, from_u);
+    if (to_u[0]) act.str(2, to_u);
+    if (from_nick[0]) act.str(3, from_nick);
+    if (to_nick[0]) act.str(4, to_nick);
+    act.u32(5, (uint32_t)type);
+    act.u32(6, (uint32_t)source);
+    act.u32(7, now_ts);
+    if (content[0]) act.str(8, content);
+    if (reply_cid > 0) {
+        if (reply_cid <= 0x7FFFFFFFULL) act.i32(9, (int32_t)reply_cid);
+        act.u64(12, reply_cid);
+    }
+
+    PbW grp;
+    grp.u64(1, sns_id);
+    grp.u64(2, parent_id);
+    grp.msg(3, act);
+    if (reply_cid > 0 && to_u[0]) {
+        PbW ref;
+        ref.str(1, to_u);
+        ref.u32(5, 2);
+        ref.u64(13, reply_cid);
+        grp.msg(4, ref);
+    }
+    grp.str(5, client_id);
+
+    PbW w;
+    w.msg(2, grp);
+    w.str(3, client_id);
+
+    uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/mmsnscomment", 213);
+    RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/mmsnscomment", cmdid, w.b, true, (uint32_t)source);
+    return fmt_cgi_result(r, data, n, code);
+}
+
+static int op_sns_op(const char *js, char *data, int n, int *code) {
+    uint64_t sns_id = 0, cid = 0;
+    ju64(js, "id", &sns_id);
+    if (!sns_id) ju64(js, "sns_id", &sns_id);
+    ju64(js, "comment_id", &cid);
+    if (!sns_id) { *code = 1; return snprintf(data, n, "{\"error\":\"missing sns id\"}"); }
+
+    char action[64] = {0};
+    jstr(js, "action", action, sizeof action);
+    int op_type = 0;
+    if (!strcmp(action, "delete") || !strcmp(action, "delete_post")) op_type = 1;
+    else if (!strcmp(action, "set_privacy") || !strcmp(action, "private")) op_type = 2;
+    else if (!strcmp(action, "cancel_privacy") || !strcmp(action, "public")) op_type = 3;
+    else if (!strcmp(action, "delete_comment")) op_type = 4;
+    else if (!strcmp(action, "unlike") || !strcmp(action, "cancel_like")) op_type = 5;
+    jint(js, "op_type", &op_type);
+    if (!op_type) { *code = 1; return snprintf(data, n, "{\"error\":\"missing op_type/action\"}"); }
+
+    char ext_b64[4096] = {0};
+    jstr(js, "ext_b64", ext_b64, sizeof ext_b64);
+    std::vector<uint8_t> ext = ext_b64[0] ? base64_decode(ext_b64) : std::vector<uint8_t>{};
+    if (ext.empty() && op_type == 4 && cid > 0) {
+        PbW dc;
+        if (cid <= 0x7FFFFFFFULL) dc.i32(1, (int32_t)cid);
+        ext = std::move(dc.b);
+    }
+
+    PbW item;
+    item.u64(1, sns_id);
+    item.u32(2, (uint32_t)op_type);
+    if (!ext.empty()) pb_sk_buf(item, 3, ext.data(), ext.size());
+
+    PbW w;
+    w.u32(2, 1);
+    w.msg(3, item);
+
+    uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/mmsnsobjectop", 218);
+    RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/mmsnsobjectop", cmdid, w.b, true, 0);
+    return fmt_cgi_result(r, data, n, code);
+}
+
+static int op_sns_feed(const char *js, char *data, int n, int *code) {
+    char action[32] = {0}, md5[256] = {0}, username[256] = {0};
+    jstr(js, "action", action, sizeof action);
+    jstr(js, "first_page_md5", md5, sizeof md5);
+    jstr(js, "username", username, sizeof username);
+    if (!username[0]) jstr(js, "wxid", username, sizeof username);
+    uint64_t max_id = 0, min_id = 0, client_latest = 0, obj_id = 0;
+    ju64(js, "max_id", &max_id);
+    ju64(js, "min_filter_id", &min_id);
+    ju64(js, "client_latest_id", &client_latest);
+    ju64(js, "id", &obj_id);
+    if (!obj_id) ju64(js, "sns_id", &obj_id);
+    int last_req = 0; jint(js, "last_request_time", &last_req);
+
+    if (!action[0]) snprintf(action, sizeof action, obj_id ? "detail" : (username[0] ? "userpage" : "timeline"));
+
+    if (!strcmp(action, "detail")) {
+        if (!obj_id) { *code = 1; return snprintf(data, n, "{\"error\":\"missing sns id\"}"); }
+        int grp_det = 0; jint(js, "group_detail", &grp_det);
+        PbW w;
+        w.u64(2, obj_id);
+        w.u32(3, (uint32_t)grp_det);
+        uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/mmsnsobjectdetail", 210);
+        RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/mmsnsobjectdetail", cmdid, w.b, true, 0);
+        return fmt_cgi_result(r, data, n, code);
+    }
+    if (!strcmp(action, "userpage")) {
+        if (!username[0]) {
+            std::string sw = query_self_wxid();
+            if (!sw.empty()) snprintf(username, sizeof username, "%s", sw.c_str());
+        }
+        int source = 0; jint(js, "source", &source);
+        int filter_type = 0; jint(js, "filter_type", &filter_type);
+        PbW w;
+        w.str(2, md5);
+        w.str(3, username);
+        w.u64(4, max_id);
+        w.u32(5, (uint32_t)source);
+        w.u64(6, min_id);
+        w.u32(7, (uint32_t)last_req);
+        w.u32(8, (uint32_t)filter_type);
+        uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/mmsnsuserpage", 212);
+        RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/mmsnsuserpage", cmdid, w.b, true, 0);
+        return fmt_cgi_result(r, data, n, code);
+    }
+    PbW w;
+    w.str(2, md5);
+    w.u64(3, max_id);
+    w.u64(4, min_id);
+    w.u32(5, (uint32_t)last_req);
+    w.u64(6, client_latest);
+    uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/mmsnstimeline", 211);
+    RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/mmsnstimeline", cmdid, w.b, true, 0);
+    return fmt_cgi_result(r, data, n, code);
+}
+
+static int op_finder_biz(const char *js, char *data, int n, int *code) {
+    char action[64] = {0};
+    jstr(js, "action", action, sizeof action);
+    PbW fbr;
+    int userver = 20240000; jint(js, "userver", &userver);
+    fbr.u32(1, (uint32_t)userver);
+
+    if (!strcmp(action, "finderinit")) {
+        PbW w;
+        w.msg(2, fbr);
+        uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/finderinit", 3930);
+        RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/finderinit", cmdid, w.b, true, 0);
+        return fmt_cgi_result(r, data, n, code);
+    }
+    if (!strcmp(action, "findersync")) {
+        int selector = 0; jint(js, "selector", &selector);
+        int scene = 0; jint(js, "scene", &scene);
+        char key_b64[4096] = {0}; jstr(js, "key_buf_b64", key_b64, sizeof key_b64);
+        PbW w;
+        w.u32(3, (uint32_t)selector);
+        if (key_b64[0]) {
+            std::vector<uint8_t> kb = base64_decode(key_b64);
+            pb_sk_buf(w, 4, kb.data(), kb.size());
+        }
+        w.u32(8, (uint32_t)scene);
+        w.msg(10, fbr);
+        uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/findersync", 3565);
+        RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/findersync", cmdid, w.b, true, (uint32_t)scene);
+        return fmt_cgi_result(r, data, n, code);
+    }
+    if (!strcmp(action, "finderuserpagepreview") || !strcmp(action, "finder_preview")) {
+        char fuser[256] = {0};
+        jstr(js, "finder_username", fuser, sizeof fuser);
+        if (!fuser[0]) jstr(js, "username", fuser, sizeof fuser);
+        if (!fuser[0]) { *code = 1; return snprintf(data, n, "{\"error\":\"missing finder_username\"}"); }
+        PbW w;
+        w.msg(2, fbr);
+        w.str(11, fuser);
+        uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/finderuserpagepreview", 6611);
+        RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/finderuserpagepreview", cmdid, w.b, true, 0);
+        return fmt_cgi_result(r, data, n, code);
+    }
+    if (!strcmp(action, "batchgetappmsg")) {
+        std::vector<std::string> urls;
+        jstr_list(js, "urls", urls);
+        if (urls.empty()) jstr_list(js, "url", urls);
+        if (urls.empty()) { *code = 1; return snprintf(data, n, "{\"error\":\"missing url/urls\"}"); }
+        int scene = 0, subscene = 0;
+        jint(js, "scene", &scene);
+        jint(js, "subscene", &subscene);
+        PbW w;
+        for (const auto &u : urls) w.str(2, u);
+        if (scene) w.u32(6, (uint32_t)scene);
+        if (subscene) w.u32(7, (uint32_t)subscene);
+        uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/mmbiz-bin/batchgetappmsg", 2594);
+        RawCgiResult r = wx_send_raw_cgi("/cgi-bin/mmbiz-bin/batchgetappmsg", cmdid, w.b, true, (uint32_t)scene);
+        return fmt_cgi_result(r, data, n, code);
+    }
+    *code = 1;
+    return snprintf(data, n, "{\"error\":\"unknown finder/biz action\"}");
+}
+
+// ── 直接通过微信 InitContact CGI 获取全量好友/群 wxid（不走 SQLite） ──
+static bool parse_initcontact_resp(const std::vector<uint8_t> &buf,
+                                   uint32_t *seq_wx, uint32_t *seq_cr, uint32_t *cont,
+                                   std::vector<std::string> &users, std::string &seen_guard) {
+    (void)seen_guard;
+    const uint8_t *p = buf.data();
+    size_t len = buf.size(), off = 0;
+    while (off < len) {
+        uint64_t k = 0;
+        if (!pb_read_varint(p, len, &off, &k)) break;
+        uint32_t f = (uint32_t)(k >> 3), wt = (uint32_t)(k & 7);
+        if (wt == 0) {
+            uint64_t v = 0;
+            if (!pb_read_varint(p, len, &off, &v)) break;
+            if (f == 2 && seq_wx) *seq_wx = (uint32_t)v;
+            else if (f == 3 && seq_cr) *seq_cr = (uint32_t)v;
+            else if (f == 4 && cont) *cont = (uint32_t)v;
+        } else if (wt == 2) {
+            uint64_t sl = 0;
+            if (!pb_read_varint(p, len, &off, &sl) || off + sl > len) break;
+            if (f == 5 && sl > 0) {
+                users.emplace_back((const char *)(p + off), (size_t)sl);
+            }
+            off += (size_t)sl;
+        } else if (!pb_skip_field(p, len, &off, wt)) break;
+    }
+    return true;
+}
+
+static int op_friends(const char *js, char *data, int n, int *code) {
+    std::string self_wxid = query_self_wxid();
+    if (self_wxid.empty()) {
+        *code = 3;
+        return snprintf(data, n, "{\"error\":\"self_wxid empty (not logged in?)\"}");
+    }
+    int seq_wx_i = 0, seq_cr_i = 0, max_pages = 25;
+    jint(js, "seq_wx", &seq_wx_i);
+    jint(js, "seq_cr", &seq_cr_i);
+    jint(js, "max_pages", &max_pages);
+    if (max_pages < 1) max_pages = 1;
+    if (max_pages > 100) max_pages = 100;
+
+    uint32_t seq_wx = (uint32_t)seq_wx_i, seq_cr = (uint32_t)seq_cr_i, cont = 0;
+    std::vector<std::string> all_users;
+    uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/initcontact", 851);
+
+    int pages = 0;
+    RawCgiResult last_r = {};
+    for (; pages < max_pages; pages++) {
+        PbW w;
+        w.str(1, self_wxid);
+        w.u32(2, seq_wx);
+        w.u32(3, seq_cr);
+        last_r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/initcontact", cmdid, w.b, false, 0);
+        if (!last_r.ok) {
+            return fmt_cgi_result(last_r, data, n, code);
+        }
+        uint32_t n_wx = seq_wx, n_cr = seq_cr, n_cont = 0;
+        size_t prev_sz = all_users.size();
+        parse_initcontact_resp(last_r.resp_bytes, &n_wx, &n_cr, &n_cont, all_users, self_wxid);
+        bool progressed = (n_wx != seq_wx || n_cr != seq_cr || all_users.size() > prev_sz);
+        seq_wx = n_wx;
+        seq_cr = n_cr;
+        cont = n_cont;
+        if (cont == 0 || !progressed) break;
+    }
+
+    // Deduplicate preserving order
+    std::vector<std::string> uniq;
+    uniq.reserve(all_users.size());
+    for (const auto &u : all_users) {
+        bool dup = false;
+        for (const auto &e : uniq) {
+            if (e == u) { dup = true; break; }
+        }
+        if (!dup) uniq.push_back(u);
+    }
+
+    *code = 0;
+    std::string json;
+    json.reserve(uniq.size() * 32 + 256);
+    char esc_self[256] = {0};
+    jesc(self_wxid.c_str(), esc_self, sizeof esc_self);
+    char hdr[512];
+    snprintf(hdr, sizeof hdr,
+             "{\"ok\":true,\"self_wxid\":\"%s\",\"pages\":%d,\"seq_wx\":%u,\"seq_cr\":%u,"
+             "\"continue\":%u,\"count\":%zu,\"wxids\":[",
+             esc_self, pages + (cont ? 0 : 1), seq_wx, seq_cr, cont, uniq.size());
+    json += hdr;
+    bool first = true;
+    for (const auto &u : uniq) {
+        char esc[512] = {0};
+        jesc(u.c_str(), esc, sizeof esc);
+        if (json.size() + strlen(esc) + 16 >= (size_t)n) break;
+        if (!first) json += ",";
+        first = false;
+        json += "\""; json += esc; json += "\"";
+    }
+    json += "]}";
+    return snprintf(data, n, "%s", json.c_str());
+}
+
+// ── 直接通过 NewSendMsg CGI (522) 发文本消息（不依赖 UI 或本地会话） ──
+static RawCgiResult wx_send_text_cgi(const char *to_wxid, const char *text,
+                                     uint64_t *msg_id_out = nullptr,
+                                     uint64_t *new_msg_id_out = nullptr,
+                                     uint32_t *create_time_out = nullptr) {
+    static std::atomic<uint32_t> seq{1};
+    uint32_t now_ts = (uint32_t)time(NULL);
+    uint32_t cid = (now_ts ^ (seq.fetch_add(1) << 16)) & 0x7FFFFFFFu;
+    if (!cid) cid = now_ts;
+
+    PbW item;
+    pb_sk_str(item, 1, to_wxid);
+    item.str(2, text);
+    item.u32(3, 1);       // type = 1 (Text)
+    item.u32(4, now_ts);
+    item.u32(5, cid);
+    item.u32(7, 0);
+
+    PbW w;
+    w.u32(1, 1);
+    w.msg(2, item);
+    uint64_t cmdid = resolve_cgi_cmdid_by_uri("/cgi-bin/micromsg-bin/newsendmsg", 522);
+    RawCgiResult r = wx_send_raw_cgi("/cgi-bin/micromsg-bin/newsendmsg", cmdid, w.b, false, 0);
+    if (r.ok && !r.resp_bytes.empty()) {
+        const uint8_t *p = r.resp_bytes.data();
+        size_t len = r.resp_bytes.size(), off = 0;
+        while (off < len) {
+            uint64_t k = 0;
+            if (!pb_read_varint(p, len, &off, &k)) break;
+            uint32_t f = (uint32_t)(k >> 3), wt = (uint32_t)(k & 7);
+            if (wt == 2 && f == 3) {
+                uint64_t sl = 0;
+                if (!pb_read_varint(p, len, &off, &sl) || off + sl > len) break;
+                const uint8_t *sp = p + off; size_t soff = 0;
+                while (soff < sl) {
+                    uint64_t sk = 0;
+                    if (!pb_read_varint(sp, (size_t)sl, &soff, &sk)) break;
+                    uint32_t sf = (uint32_t)(sk >> 3), swt = (uint32_t)(sk & 7);
+                    if (swt == 0) {
+                        uint64_t sv = 0;
+                        if (!pb_read_varint(sp, (size_t)sl, &soff, &sv)) break;
+                        if (sf == 3 && msg_id_out) *msg_id_out = sv;
+                        else if (sf == 5 && create_time_out) *create_time_out = (uint32_t)sv;
+                        else if (sf == 8 && new_msg_id_out) *new_msg_id_out = sv;
+                    } else if (!pb_skip_field(sp, (size_t)sl, &soff, swt)) break;
+                }
+                off += (size_t)sl;
+            } else if (!pb_skip_field(p, len, &off, wt)) break;
+        }
     }
     return r;
 }
@@ -1671,6 +3469,7 @@ static bool on_main(void (^blk)(void)) {
 static int op_status(char *data, int n) {
     SendChainInfo sc = resolve_send_chain();
     CoreSendInfo cc = resolve_core_chain();
+    CgiEngineInfo ce = resolve_cgi_engine();
 #ifndef WXAGENT_CLI
     CoreHandlesDiag ch = cc.ok ? core_probe_or_send(cc, NULL, NULL, false) : CoreHandlesDiag{};
 #endif
@@ -1678,8 +3477,8 @@ static int op_status(char *data, int n) {
     int ready = (g_view && g_input) ? 1 : 0;
     snprintf(g_cls_out, sizeof g_cls_out, "%s", g_input_class);
     return snprintf(data, n,
-        "{\"core_ok\":%s,\"core_live\":%s,\"send_msg_svc\":%llu,"
-        "\"send_text\":%llu,\"co_send_text\":%llu,"
+        "{\"core_ok\":%s,\"core_live\":%s,\"cgi_ok\":%s,\"send_msg_svc\":%llu,"
+        "\"send_text\":%llu,\"co_send_text\":%llu,\"send_cgi_core\":%llu,"
         "\"metaobject\":%llu,\"vtable\":%llu,\"qt_static_metacall\":%llu,"
         "\"send_impl\":%llu,\"send_builder\":%llu,\"send_id\":%d,"
         "\"view\":%llu,\"input\":%llu,\"hooked\":%s,"
@@ -1687,11 +3486,18 @@ static int op_status(char *data, int n) {
         "\"err\":\"%s\"}",
         cc.ok ? "true" : "false",
 #ifndef WXAGENT_CLI
-        ch.ok ? "true" : "false", (unsigned long long)ch.send_msg_svc,
+        ch.ok ? "true" : "false",
 #else
-        "false", 0ULL,
+        "false",
+#endif
+        ce.ok ? "true" : "false",
+#ifndef WXAGENT_CLI
+        (unsigned long long)ch.send_msg_svc,
+#else
+        0ULL,
 #endif
         (unsigned long long)cc.send_text, (unsigned long long)cc.co_send_text,
+        (unsigned long long)ce.send_cgi_core,
         (unsigned long long)sc.metaobj, (unsigned long long)sc.vtable,
         (unsigned long long)sc.qt_static_metacall,
         (unsigned long long)sc.send_impl, (unsigned long long)sc.send_builder, sc.send_id,
@@ -1707,31 +3513,38 @@ struct StrBox { char s[256]; };
 static int op_resolve(char *data, int n) {
     SendChainInfo sc = resolve_send_chain();
     CoreSendInfo cc = resolve_core_chain();
+    CgiEngineInfo ce = resolve_cgi_engine();
 #ifndef WXAGENT_CLI
     CoreHandlesDiag ch = cc.ok ? core_probe_or_send(cc, NULL, NULL, false) : CoreHandlesDiag{};
+    uint64_t self_uin = query_self_uin();
+    std::string self_wxid_s = ch.ok ? query_self_wxid() : "";
+    char self_wxid_esc[256] = {0};
+    jesc(self_wxid_s.c_str(), self_wxid_esc, sizeof self_wxid_esc);
 #endif
     int ready = (g_view && g_input) ? 1 : 0;
     snprintf(g_cls_out, sizeof g_cls_out, "%s", g_input_class);
     return snprintf(data, n,
         "{\"ok\":%s,\"slide\":\"0x%llx\",\"build\":\"%s\","
-        "\"core_ok\":%s,\"co_send_text\":\"0x%llx\",\"send_text\":\"0x%llx\","
+        "\"core_ok\":%s,\"cgi_ok\":%s,\"co_send_text\":\"0x%llx\",\"send_text\":\"0x%llx\","
+        "\"send_cgi_core\":\"0x%llx\",\"cgi_task_init\":\"0x%llx\",\"get_device_id\":\"0x%llx\","
         "\"get_account_ctx\":\"0x%llx\",\"get_service_hub\":\"0x%llx\",\"get_send_msg_svc\":\"0x%llx\","
 #ifndef WXAGENT_CLI
-        "\"core_live\":%s,\"account_ctx\":\"0x%llx\",\"service_hub\":\"0x%llx\",\"send_msg_svc\":\"0x%llx\",\"core_err\":\"%s\","
+        "\"core_live\":%s,\"self_uin\":%llu,\"self_wxid\":\"%s\",\"account_ctx\":\"0x%llx\",\"service_hub\":\"0x%llx\",\"send_msg_svc\":\"0x%llx\",\"core_err\":\"%s\","
 #endif
         "\"metaobject\":\"0x%llx\",\"vtable\":\"0x%llx\",\"qt_metacall\":\"0x%llx\","
         "\"qt_static_metacall\":\"0x%llx\",\"send_id\":%d,"
         "\"send_case\":\"0x%llx\",\"send_impl\":\"0x%llx\",\"send_builder\":\"0x%llx\","
         "\"object_ready\":%s,\"view\":\"0x%llx\",\"input\":\"0x%llx\",\"input_class\":\"%s\"}",
-        cc.ok ? "true" : "false", (unsigned long long)g_slide, g_build,
-        cc.ok ? "true" : "false",
+        (cc.ok && ce.ok) ? "true" : "false", (unsigned long long)g_slide, g_build,
+        cc.ok ? "true" : "false", ce.ok ? "true" : "false",
         (unsigned long long)cc.co_send_text, (unsigned long long)cc.send_text,
+        (unsigned long long)ce.send_cgi_core, (unsigned long long)ce.cgi_task_init,
+        (unsigned long long)ce.get_device_id,
         (unsigned long long)cc.get_account_ctx, (unsigned long long)cc.get_service_hub,
         (unsigned long long)cc.get_send_msg_svc,
 #ifndef WXAGENT_CLI
-        ch.ok ? "true" : "false",
-        (unsigned long long)ch.account_ctx, (unsigned long long)ch.service_hub,
-        (unsigned long long)ch.send_msg_svc, ch.err,
+        ch.ok ? "true" : "false", (unsigned long long)self_uin, self_wxid_esc, (unsigned long long)ch.account_ctx,
+        (unsigned long long)ch.service_hub, (unsigned long long)ch.send_msg_svc, ch.err,
 #endif
         (unsigned long long)sc.metaobj, (unsigned long long)sc.vtable,
         (unsigned long long)sc.qt_metacall, (unsigned long long)sc.qt_static_metacall,
@@ -1848,7 +3661,27 @@ static int op_send(const char *js, char *data, int n, int *code) {
     }
 
 #ifndef WXAGENT_CLI
-    // 路线 K：非 UI 底层 Core SendText 直发（不需要切窗口 / 键盘焦点）
+    // 路线 CGI：direct SendCgiCore newsendmsg (522) — 或 via=core 失败时自动回落
+    if (!strcmp(via, "cgi")) {
+        if (!core_to || !core_to[0]) {
+            *code = 1;
+            return snprintf(data, n, "{\"via\":\"cgi\",\"error\":\"missing wxid/chat\"}");
+        }
+        uint64_t mid = 0, nmid = 0; uint32_t cts = 0;
+        RawCgiResult cr = wx_send_text_cgi(core_to, text, &mid, &nmid, &cts);
+        if (cr.ok) {
+            *code = 0;
+            char esc_to[256] = {0};
+            jesc(core_to, esc_to, sizeof esc_to);
+            return snprintf(data, n,
+                "{\"via\":\"cgi\",\"task_id\":%u,\"wxid\":\"%s\",\"msg_id\":%llu,"
+                "\"new_msg_id\":%llu,\"create_time\":%u,\"ret\":0}",
+                cr.task_id, esc_to, (unsigned long long)mid, (unsigned long long)nmid, cts);
+        }
+        return fmt_cgi_result(cr, data, n, code);
+    }
+
+    // 路线 K：非 UI 底层 Core SendText 直发（不切窗口；若 CoSendTextMessage 返 0 则自动走 NewSendMsg CGI）
     bool want_core = !strcmp(via, "core");
     bool try_core = want_core || (!strcmp(via, "auto") && (wxid[0] || looks_like_wxid(chat)));
     char core_err[128] = {0};
@@ -1862,6 +3695,19 @@ static int op_send(const char *js, char *data, int n, int *code) {
             return snprintf(data, n,
                 "{\"via\":\"core\",\"local_id\":%lld,\"wxid\":\"%s\",\"send_msg_svc\":\"0x%llx\"}",
                 (long long)ch.local_id, esc_to, (unsigned long long)ch.send_msg_svc);
+        }
+        if (core_to && core_to[0] && looks_like_wxid(core_to)) {
+            uint64_t mid = 0, nmid = 0; uint32_t cts = 0;
+            RawCgiResult cr = wx_send_text_cgi(core_to, text, &mid, &nmid, &cts);
+            if (cr.ok) {
+                *code = 0;
+                char esc_to[256] = {0};
+                jesc(core_to, esc_to, sizeof esc_to);
+                return snprintf(data, n,
+                    "{\"via\":\"core->cgi\",\"task_id\":%u,\"wxid\":\"%s\",\"msg_id\":%llu,"
+                    "\"new_msg_id\":%llu,\"create_time\":%u,\"ret\":0}",
+                    cr.task_id, esc_to, (unsigned long long)mid, (unsigned long long)nmid, cts);
+            }
         }
         snprintf(core_err, sizeof core_err, "%s", ch.err);
         if (want_core) {
@@ -2332,35 +4178,36 @@ static void handle(const char *line, char *out, int outn) {
     }
     struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
     int code = 0;
-    char data[4096] = {0};
+    const int dn = 512 * 1024;
+    char *data = (char *)calloc(1, (size_t)dn);
     int ok = 1;
 
     if (!strcmp(op, "ping")) {
-        snprintf(data, sizeof data,
+        snprintf(data, (size_t)dn,
                  "{\"pid\":%d,\"version\":\"%s\",\"build\":\"%s\",\"active\":%s,\"windows\":%lu}",
                  getpid(),
                  (const char *)[[[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] description] UTF8String] ?: "?",
                  (const char *)[[[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] description] UTF8String] ?: "?",
                  NSApp.isActive ? "true" : "false", (unsigned long)NSApp.windows.count);
     } else if (!strcmp(op, "status")) {
-        op_status(data, sizeof data);
+        op_status(data, (size_t)dn);
     } else if (!strcmp(op, "resolve")) {
-        op_resolve(data, sizeof data);
+        op_resolve(data, (size_t)dn);
     } else if (!strcmp(op, "hook")) {
-        op_hook(data, sizeof data, &code);
+        op_hook(data, (size_t)dn, &code);
         ok = (code == 0);
     } else if (!strcmp(op, "capture")) {
-        op_capture(data, sizeof data);
+        op_capture(data, (size_t)dn);
     } else if (!strcmp(op, "locate")) {
         int force = 1;
         __block int okk = 0;
         on_main(^{ okk = locate(force != 0) ? 1 : 0; });
         ok = okk; code = ok ? 0 : 2;
-        snprintf(data, sizeof data, "{\"located\":%s,\"err\":\"%s\"}", ok ? "true" : "false", g_last_err);
+        snprintf(data, (size_t)dn, "{\"located\":%s,\"err\":\"%s\"}", ok ? "true" : "false", g_last_err);
     } else if (!strcmp(op, "diag")) {
         QtClass v = find_class_known("mmui::ChatInputView");
         QtClass f = find_class_known("mmui::ChatInputField");
-        snprintf(data, sizeof data,
+        snprintf(data, (size_t)dn,
                  "{\"slide\":\"0x%llx\",\"build\":\"%s\","
                  "\"view\":{\"ok\":%s,\"mo\":\"0x%llx\",\"vt\":\"0x%llx\",\"mc\":\"0x%llx\"},"
                  "\"field\":{\"ok\":%s,\"mo\":\"0x%llx\",\"vt\":\"0x%llx\",\"mc\":\"0x%llx\"},"
@@ -2380,7 +4227,7 @@ static void handle(const char *line, char *out, int outn) {
             [w makeKeyAndOrderFront:nil];
             done = 1;
         });
-        snprintf(data, sizeof data, "{\"focused\":%s}", done ? "true" : "false");
+        snprintf(data, (size_t)dn, "{\"focused\":%s}", done ? "true" : "false");
         ok = done; code = done ? 0 : 3;
     } else if (!strcmp(op, "qinfo")) {
         // 一个 QObject 的类名 / 父对象 / 子对象清单（按 d_ptr 布局：q_ptr@8 parent@16 children@24）
@@ -2408,14 +4255,14 @@ static void handle(const char *line, char *out, int outn) {
         char out[4096];
         snprintf(out, sizeof out, "{\"addr\":\"0x%llx\",\"cls\":\"%s\",\"dp\":\"0x%llx\",\"parent\":\"0x%llx\",\"pcls\":\"%s\",\"kids\":%s,\"nk\":%d}",
                  (unsigned long long)o, c0, (unsigned long long)dp, (unsigned long long)par, pc, kids, kn);
-        snprintf(data, sizeof data, "%s", out);
+        snprintf(data, (size_t)dn, "%s", out);
     } else if (!strcmp(op, "settext")) {
         uint64_t w = jaddr(line, "addr", 0);
         char text[2048] = {0}; jstr(line, "text", text, sizeof text);
         NSString *nsText = [NSString stringWithUTF8String:text] ?: @"";
         __block int sok = 0;
         on_main(^{ sok = set_text(w, nsText.UTF8String) ? 1 : 0; });
-        snprintf(data, sizeof data, "{\"addr\":\"0x%llx\",\"set\":%d,\"chars\":%d}", (unsigned long long)w, sok, (int)strlen(text));
+        snprintf(data, (size_t)dn, "{\"addr\":\"0x%llx\",\"set\":%d,\"chars\":%d}", (unsigned long long)w, sok, (int)strlen(text));
     } else if (!strcmp(op, "sendonly")) {
         // 直接对给定地址调 Send（空输入是安全空转）；dry=1 只回报 obj+0x200 的形态供判断
         uint64_t view = jaddr(line, "view", 0);
@@ -2430,7 +4277,7 @@ static void handle(const char *line, char *out, int outn) {
             if (st_ok) { uint64_t svt = rd64(st); if (svt) vt_lookup(svt, sc.s, sizeof sc.s); }
             if (!dry) sent = trigger_send(view, action) ? 1 : 0;
         });
-        snprintf(data, sizeof data,
+        snprintf(data, (size_t)dn,
                  "{\"view\":\"0x%llx\",\"state_200\":\"0x%llx\",\"state_ok\":%d,\"state_cls\":\"%s\",\"sent\":%d,\"action\":%d}",
                  (unsigned long long)view, (unsigned long long)st, st_ok, sc.s, sent, action);
     } else if (!strcmp(op, "kids")) {
@@ -2455,7 +4302,7 @@ static void handle(const char *line, char *out, int outn) {
             }
         }
         ku += snprintf(kb + ku, sizeof kb - ku, "]");
-        snprintf(data, sizeof data, "{\"addr\":\"0x%llx\",\"off\":%d,\"dp\":\"0x%llx\",\"list\":\"0x%llx\",\"kids\":%s,\"n\":%d}",
+        snprintf(data, (size_t)dn, "{\"addr\":\"0x%llx\",\"off\":%d,\"dp\":\"0x%llx\",\"list\":\"0x%llx\",\"kids\":%s,\"n\":%d}",
                  (unsigned long long)o, off, (unsigned long long)dp, (unsigned long long)(dp ? rd64(dp + (uint64_t)off) : 0), kb, kn);
     } else if (!strcmp(op, "sendat")) {
         // 对指定 ChatInputView 地址：找 QTextEdit 子对象 → setPlainText → Send
@@ -2477,7 +4324,7 @@ static void handle(const char *line, char *out, int outn) {
                 sent = trigger_send(view, action) ? 1 : 0;
             }
         });
-        snprintf(data, sizeof data,
+        snprintf(data, (size_t)dn,
                  "{\"view\":\"0x%llx\",\"vcls\":\"%s\",\"child\":\"0x%llx\",\"typed\":%d,\"sent\":%d,\"action\":%d,\"chars\":%d}",
                  (unsigned long long)view, vc.s, (unsigned long long)child, typed, sent, action, (int)strlen(text));
     } else if (!strcmp(op, "qobjs")) {
@@ -2523,7 +4370,7 @@ static void handle(const char *line, char *out, int outn) {
             a += size;
         }
         used += snprintf(out + used, sizeof out - used, "],\"n\":%d}", nn);
-        snprintf(data, sizeof data, "%s", out);
+        snprintf(data, (size_t)dn, "%s", out);
     } else if (!strcmp(op, "probe_obj")) {
         // 用栈缓冲扫描（不留堆缓冲，避免扫到自己的副本），命中 vt 后立刻校验 QObject 布局
         double dv = 0; jnum(line, "vt", &dv); uint64_t vt = (uint64_t)dv;
@@ -2565,7 +4412,7 @@ static void handle(const char *line, char *out, int outn) {
             a += size;
         }
         used += snprintf(out + used, sizeof out - used, "],\"n\":%d,\"cand\":%d}", nh, cand);
-        snprintf(data, sizeof data, "%s", out);
+        snprintf(data, (size_t)dn, "%s", out);
     } else if (!strcmp(op, "autosend")) {
         // 一次扫描内完成：找 ChatInputView 实例 → 校验 QObject 布局 → setPlainText → Send
         double dv = 0; jnum(line, "vt", &dv);
@@ -2617,7 +4464,7 @@ static void handle(const char *line, char *out, int outn) {
             p2 += sz;
         }
         if (b2) free(b2);
-        if (!found) { snprintf(data, sizeof data, "{\"found\":false,\"vt\":\"0x%llx\"}", (unsigned long long)vt); }
+        if (!found) { snprintf(data, (size_t)dn, "{\"found\":false,\"vt\":\"0x%llx\"}", (unsigned long long)vt); }
         else {
             obj_class(objFound, cls2, sizeof cls2, NULL);
             char childInfo[160] = {0};
@@ -2633,7 +4480,7 @@ static void handle(const char *line, char *out, int outn) {
                     sent = trigger_send(objFound, action) ? 1 : 0;
                 }
             }
-            snprintf(data, sizeof data,
+            snprintf(data, (size_t)dn,
                      "{\"found\":true,\"obj\":\"0x%llx\",\"cls\":\"%s\",\"child\":\"%s\",\"typed\":%d,\"sent\":%d,\"action\":%d,\"chars\":%d}",
                      (unsigned long long)objFound, cls2, childInfo, typed, sent, action, (int)strlen(text));
         }
@@ -2695,12 +4542,12 @@ static void handle(const char *line, char *out, int outn) {
         }
         if (buf) free(buf);
         used += snprintf(out + used, sizeof out - used, "],\"n\":%d}", nh);
-        snprintf(data, sizeof data, "%s", out);
+        snprintf(data, (size_t)dn, "%s", out);
     } else if (!strcmp(op, "findq")) {
         // 精确找某个 8 字节值（通常是 vtable 指针）在可写内存里的出现位置，并回读上下文
         double dv = 0; jnum(line, "vt", &dv);
         uint64_t want = (uint64_t)dv;
-        if (!want) { snprintf(data, sizeof data, "{\"err\":\"vt required\"}"); }
+        if (!want) { snprintf(data, (size_t)dn, "{\"err\":\"vt required\"}"); }
         else {
             char out[4096]; size_t used = 0;
             used += snprintf(out + used, sizeof out - used, "{\"vt\":\"0x%llx\",\"hits\":[",
@@ -2744,7 +4591,7 @@ static void handle(const char *line, char *out, int outn) {
             }
             if (buf) free(buf);
             used += snprintf(out + used, sizeof out - used, "],\"n\":%d}", nh);
-            snprintf(data, sizeof data, "%s", out);
+            snprintf(data, (size_t)dn, "%s", out);
         }
     } else if (!strcmp(op, "click2")) {
         double cx = 0, cy = 0;
@@ -2752,7 +4599,7 @@ static void handle(const char *line, char *out, int outn) {
         jnum(line, "x", &cx); jnum(line, "y", &cy); jnum(line, "mode", (double *)0);
         { double m = 0; jnum(line, "mode", &m); mode = (int)m; }
         NSWindow *w = main_win();
-        if (!w) { snprintf(data, sizeof data, "{\"err\":\"no window\"}"); }
+        if (!w) { snprintf(data, (size_t)dn, "{\"err\":\"no window\"}"); }
         else {
             NSPoint p = NSMakePoint(cx, cy);                 // 窗口坐标（左下原点）
             NSTimeInterval t = [NSDate timeIntervalSinceReferenceDate];
@@ -2776,20 +4623,20 @@ static void handle(const char *line, char *out, int outn) {
             usleep(700000);
             usleep(100000);
             NSWindow *mw = main_win();
-            snprintf(data, sizeof data, "{\"clicked\":true,\"mode\":%d,\"key\":%s,\"num\":%ld}",
+            snprintf(data, (size_t)dn, "{\"clicked\":true,\"mode\":%d,\"key\":%s,\"num\":%ld}",
                      mode, (mw && mw.isKeyWindow) ? "true" : "false", (long)(mw ? mw.windowNumber : 0));
         }
     } else if (!strcmp(op, "activate")) {
         NSRunningApplication *me = [NSRunningApplication currentApplication];
         BOOL ok = [me activateWithOptions:NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps];
         usleep(300000);
-        snprintf(data, sizeof data, "{\"activate\":%s,\"isActive\":%s,\"policy\":%ld}",
+        snprintf(data, (size_t)dn, "{\"activate\":%s,\"isActive\":%s,\"policy\":%ld}",
                  ok ? "true" : "false", [NSApp isActive] ? "true" : "false",
                  (long)[me activationPolicy]);
     } else if (!strcmp(op, "click")) {
         // 进程内投递真实 NSEvent（不是 CGEventPostToPid），Qt 会按普通鼠标事件处理。
         double cx = 0, cy = 0;
-        if (!jnum(line, "x", &cx) || !jnum(line, "y", &cy)) { code = 1; ok = 0; snprintf(data, sizeof data, "{}"); }
+        if (!jnum(line, "x", &cx) || !jnum(line, "y", &cy)) { code = 1; ok = 0; snprintf(data, (size_t)dn, "{}"); }
         else {
             __block int done = 0;
             __block double hit_x = 0, hit_y = 0;
@@ -2811,16 +4658,16 @@ static void handle(const char *line, char *out, int outn) {
                 [w sendEvent:up];
                 hit_x = cx; hit_y = cy; done = 1;
             });
-            snprintf(data, sizeof data, "{\"clicked\":%s,\"x\":%.0f,\"y\":%.0f}",
+            snprintf(data, (size_t)dn, "{\"clicked\":%s,\"x\":%.0f,\"y\":%.0f}",
                      done ? "true" : "false", hit_x, hit_y);
             ok = done; code = done ? 0 : 3;
         }
     } else if (!strcmp(op, "qtroot")) {
-        op_qtroot(data, (int)sizeof data);
+        op_qtroot(data, dn);
     } else if (!strcmp(op, "qwalk")) {
         double a = 0, d = 4;
         jnum(line, "addr", &a); jnum(line, "depth", &d);
-        op_qwalk((uint64_t)a, (int)d, data, (int)sizeof data);
+        op_qwalk((uint64_t)a, (int)d, data, dn);
     } else if (!strcmp(op, "wins")) {
         char buf[4096]; size_t used = 0;
         used += snprintf(buf + used, sizeof buf - used, "{\"windows\":[");
@@ -2838,7 +4685,7 @@ static void handle(const char *line, char *out, int outn) {
                              f.origin.x, f.origin.y, f.size.width, f.size.height, (long)w.level);
         }
         snprintf(buf + used, sizeof buf - used, "],\"count\":%d}", n);
-        snprintf(data, sizeof data, "%s", buf);
+        snprintf(data, (size_t)dn, "%s", buf);
     } else if (!strcmp(op, "scan")) {
         static const char *defaults[] = {"mmui::ChatInputView", "mmui::ChatInputField",
                                          "QTextEdit", "QLineEdit", "mmui::ChatMessageView"};
@@ -2895,18 +4742,18 @@ static void handle(const char *line, char *out, int outn) {
                          regions, tot, (unsigned long long)g_dbg_bytes,
                          (unsigned long long)g_dbg_dcwords, (unsigned long long)g_dbg_fails,
                          (unsigned long long)g_dbg_cand_name, (unsigned long long)g_dbg_cand);
-        snprintf(data, sizeof data, "%s", buf);
+        snprintf(data, (size_t)dn, "%s", buf);
     } else if (!strcmp(op, "hexscan")) {
         int reg = 0;
         int n = scan_hex_keys(&reg);
         size_t used = 0;
-        used += snprintf(data + used, sizeof data - used > 0 ? sizeof data - used : 0,
+        used += snprintf(data + used, (size_t)dn - used > 0 ? (size_t)dn - used : 0,
                          "{\"n\":%d,\"regions\":%d,\"bytes\":%llu,\"keys\":[", n, reg,
                          (unsigned long long)g_hexbytes);
         for (int i = 0; i < n; i++)
-            used += snprintf(data + used, used < sizeof data ? sizeof data - used : 0,
+            used += snprintf(data + used, used < (size_t)dn ? (size_t)dn - used : 0,
                              "%s\"%s\"", i ? "," : "", g_hexkeys[i]);
-        if (used + 2 < sizeof data) { data[used++] = ']'; data[used++] = '}'; data[used] = 0; }
+        if (used + 2 < (size_t)dn) { data[used++] = ']'; data[used++] = '}'; data[used] = 0; }
     } else if (!strcmp(op, "findbytes")) {
         char hexp[256] = {0};
         jstr(line, "hex", hexp, sizeof hexp);
@@ -2915,15 +4762,15 @@ static void handle(const char *line, char *out, int outn) {
         int plen = hex2bin(hexp, pat, sizeof pat);
         int n = find_bytes(pat, plen, win);
         size_t used = 0;
-        used += snprintf(data, sizeof data, "{\"n\":%d,\"plen\":%d,\"hits\":[", n, plen);
-        for (int i = 0; i < n && used + 2100 < sizeof data; i++) {
-            used += snprintf(data + used, sizeof data - used, "%s{\"addr\":\"0x%llx\",\"hex\":\"",
+        used += snprintf(data, (size_t)dn, "{\"n\":%d,\"plen\":%d,\"hits\":[", n, plen);
+        for (int i = 0; i < n && used + 2100 < (size_t)dn; i++) {
+            used += snprintf(data + used, (size_t)dn - used, "%s{\"addr\":\"0x%llx\",\"hex\":\"",
                              i ? "," : "", (unsigned long long)g_fb_addr[i]);
             for (int b = 0; b < win; b++)
-                used += snprintf(data + used, sizeof data - used, "%02x", g_fb_win[i][b]);
-            used += snprintf(data + used, sizeof data - used, "\"}");
+                used += snprintf(data + used, (size_t)dn - used, "%02x", g_fb_win[i][b]);
+            used += snprintf(data + used, (size_t)dn - used, "\"}");
         }
-        used += snprintf(data + used, sizeof data - used, "]}");
+        used += snprintf(data + used, (size_t)dn - used, "]}");
     } else if (!strcmp(op, "read")) {
         char addrs[32] = {0};
         jstr(line, "addr", addrs, sizeof addrs);
@@ -2937,11 +4784,11 @@ static void handle(const char *line, char *out, int outn) {
         kern_return_t kr = tmp ? mach_vm_read_overwrite(mach_task_self(), a, (mach_vm_size_t)len,
                                                        (mach_vm_address_t)tmp, &got) : 1;
         size_t used = 0;
-        used += snprintf(data, sizeof data, "{\"addr\":\"0x%llx\",\"len\":%llu,\"kr\":%d,\"hex\":\"",
+        used += snprintf(data, (size_t)dn, "{\"addr\":\"0x%llx\",\"len\":%llu,\"kr\":%d,\"hex\":\"",
                          (unsigned long long)a, (unsigned long long)got, (int)kr);
-        for (mach_vm_size_t i = 0; kr == 0 && i < got && used + 4 < sizeof data; i++)
-            used += snprintf(data + used, sizeof data - used, "%02x", tmp[i]);
-        if (used + 2 < sizeof data) { data[used++] = '"'; data[used++] = '}'; data[used] = 0; }
+        for (mach_vm_size_t i = 0; kr == 0 && i < got && used + 4 < (size_t)dn; i++)
+            used += snprintf(data + used, (size_t)dn - used, "%02x", tmp[i]);
+        if (used + 2 < (size_t)dn) { data[used++] = '"'; data[used++] = '}'; data[used] = 0; }
         free(tmp);
     } else if (!strcmp(op, "qtree")) {
         double dd = 4; jnum(line, "depth", &dd);
@@ -2949,14 +4796,14 @@ static void handle(const char *line, char *out, int outn) {
         int nr = qt_roots(roots, 32);
         size_t used = 0;
         int lines = 0;
-        used += snprintf(data, sizeof data, "{\"roots\":%d,\"tree\":\"", nr);
-        for (int i = 0; i < nr; i++) lines += qt_dump(roots[i], 0, (int)dd, data, (int)sizeof data, (int *)&used);
-        if (used + 20 < sizeof data) used += snprintf(data + used, sizeof data - used, "\",\"lines\":%d}", lines);
+        used += snprintf(data, (size_t)dn, "{\"roots\":%d,\"tree\":\"", nr);
+        for (int i = 0; i < nr; i++) lines += qt_dump(roots[i], 0, (int)dd, data, dn, (int *)&used);
+        if (used + 20 < (size_t)dn) used += snprintf(data + used, (size_t)dn - used, "\",\"lines\":%d}", lines);
     } else if (!strcmp(op, "nsdump")) {
         double a = 0; jnum(line, "addr", &a);
-        op_nsdump((uint64_t)a, data, (int)sizeof data);
+        op_nsdump((uint64_t)a, data, dn);
     } else if (!strcmp(op, "ivars")) {
-        op_ivars(data, (int)sizeof data);
+        op_ivars(data, dn);
     } else if (!strcmp(op, "vtop")) {
         double dn = 20; jnum(line, "n", &dn);
         vtop_scan();
@@ -2965,26 +4812,76 @@ static void handle(const char *line, char *out, int outn) {
                 if (g_vtop[j].n > g_vtop[i].n) { uint64_t t = g_vtop[i].vt; int c = g_vtop[i].n;
                     g_vtop[i].vt = g_vtop[j].vt; g_vtop[i].n = g_vtop[j].n; g_vtop[j].vt = t; g_vtop[j].n = c; }
         size_t used = 0;
-        used += snprintf(data, sizeof data, "{\"total\":%d,\"top\":[", g_vtopn);
+        used += snprintf(data, (size_t)dn, "{\"total\":%d,\"top\":[", g_vtopn);
         int lim = (int)dn > g_vtopn ? g_vtopn : (int)dn;
-        for (int i = 0; i < lim && used + 200 < sizeof data; i++) {
+        for (int i = 0; i < lim && used + 200 < (size_t)dn; i++) {
             char cls[128];
             const char *nm2 = vt_class(g_vtop[i].vt, cls, sizeof cls);
-            used += snprintf(data + used, sizeof data - used, "%s{\"vt\":\"0x%llx\",\"n\":%d,\"cls\":\"%s\"}",
+            used += snprintf(data + used, (size_t)dn - used, "%s{\"vt\":\"0x%llx\",\"n\":%d,\"cls\":\"%s\"}",
                              i ? "," : "", (unsigned long long)g_vtop[i].vt, g_vtop[i].n, nm2 ? nm2 : "?");
         }
-        if (used + 4 < sizeof data) { data[used++] = ']'; data[used++] = '}'; data[used] = 0; }
+        if (used + 4 < (size_t)dn) { data[used++] = ']'; data[used++] = '}'; data[used] = 0; }
     } else if (!strcmp(op, "tags")) {
-        region_tags(data, (int)sizeof data);
+        region_tags(data, dn);
     } else if (!strcmp(op, "tree")) {
-        op_tree(data, sizeof data);
+        op_tree(data, (size_t)dn);
     } else if (!strcmp(op, "key")) {
-        op_key(line, data, sizeof data, &code);
+        op_key(line, data, (size_t)dn, &code);
     } else if (!strcmp(op, "log")) {
-        op_log(data, sizeof data);
+        op_log(data, (size_t)dn);
     } else if (!strcmp(op, "send")) {
-        op_send(line, data, sizeof data, &code);
+        op_send(line, data, dn, &code);
         ok = (code == 0);
+#ifndef WXAGENT_CLI
+    } else if (!strcmp(op, "rawcgi")) {
+        op_rawcgi(line, data, dn, &code);
+        ok = (code == 0);
+    } else if (!strcmp(op, "pat")) {
+        op_pat(line, data, dn, &code);
+        ok = (code == 0);
+    } else if (!strcmp(op, "revoke")) {
+        op_revoke(line, data, dn, &code);
+        ok = (code == 0);
+    } else if (!strcmp(op, "verifyuser")) {
+        op_verifyuser(line, data, dn, &code);
+        ok = (code == 0);
+    } else if (!strcmp(op, "oplog")) {
+        op_oplog(line, data, dn, &code);
+        ok = (code == 0);
+    } else if (!strcmp(op, "search_contact")) {
+        op_search_contact(line, data, dn, &code);
+        ok = (code == 0);
+    } else if (!strcmp(op, "get_contact")) {
+        op_get_contact(line, data, dn, &code);
+        ok = (code == 0);
+    } else if (!strcmp(op, "del_contact")) {
+        char wxid[256] = {0}; jstr(line, "wxid", wxid, sizeof wxid);
+        if (!wxid[0]) jstr(line, "to", wxid, sizeof wxid);
+        if (!wxid[0]) { code = 1; snprintf(data, dn, "{\"error\":\"missing wxid\"}"); }
+        else { PbW p; pb_sk_str(p, 1, wxid); send_single_oplog(7, p.b, data, dn, &code); }
+        ok = (code == 0);
+    } else if (!strcmp(op, "chatroom")) {
+        op_chatroom(line, data, dn, &code);
+        ok = (code == 0);
+    } else if (!strcmp(op, "sns_post")) {
+        op_sns_post(line, data, dn, &code);
+        ok = (code == 0);
+    } else if (!strcmp(op, "sns_comment")) {
+        op_sns_comment(line, data, dn, &code);
+        ok = (code == 0);
+    } else if (!strcmp(op, "sns_op")) {
+        op_sns_op(line, data, dn, &code);
+        ok = (code == 0);
+    } else if (!strcmp(op, "sns_feed")) {
+        op_sns_feed(line, data, dn, &code);
+        ok = (code == 0);
+    } else if (!strcmp(op, "finder_biz")) {
+        op_finder_biz(line, data, dn, &code);
+        ok = (code == 0);
+    } else if (!strcmp(op, "friends")) {
+        op_friends(line, data, dn, &code);
+        ok = (code == 0);
+#endif
     } else if (!strcmp(op, "snap")) {
         __block NSString *path = nil;
         on_main(^{
@@ -2998,10 +4895,10 @@ static void handle(const char *line, char *out, int outn) {
             path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"wxagent.png"];
             [png writeToFile:path atomically:YES];
         });
-        snprintf(data, sizeof data, "{\"file\":\"%s\"}", path.UTF8String ?: "");
+        snprintf(data, (size_t)dn, "{\"file\":\"%s\"}", path.UTF8String ?: "");
     } else {
         ok = 0; code = 7;
-        snprintf(data, sizeof data, "{\"error\":\"unknown op\"}");
+        snprintf(data, (size_t)dn, "{\"error\":\"unknown op\"}");
     }
 
     struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -3009,6 +4906,7 @@ static void handle(const char *line, char *out, int outn) {
     logrow(op, ok, code, ms);
     snprintf(out, outn, "{\"id\":\"%s\",\"ok\":%s,\"code\":%d,\"data\":%s,\"ms\":%d}\n",
              id, ok ? "true" : "false", code, data, ms);
+    free(data);
 }
 
 // ═══════════════════════════ socket 服务 ═══════════════════════════
@@ -3028,14 +4926,18 @@ static void *conn_thread(void *arg) {
         while ((nl = strchr(line, '\n'))) {
             *nl = 0;
             if (line[0]) {
-                char out[8192];
-                @autoreleasepool { handle(line, out, sizeof out); }
-                size_t len = strlen(out);
-                ssize_t w = 0;
-                while ((size_t)w < len) {
-                    ssize_t k = write((int)fd, out + w, len - (size_t)w);
-                    if (k <= 0) break;
-                    w += k;
+                const int on = 520 * 1024;
+                char *out = (char *)malloc((size_t)on);
+                if (out) {
+                    @autoreleasepool { handle(line, out, on); }
+                    size_t len = strlen(out);
+                    ssize_t w = 0;
+                    while ((size_t)w < len) {
+                        ssize_t k = write((int)fd, out + w, len - (size_t)w);
+                        if (k <= 0) break;
+                        w += k;
+                    }
+                    free(out);
                 }
             }
             size_t rest = used - (size_t)(nl + 1 - line);
@@ -3482,6 +5384,19 @@ int main(int argc, char **argv) {
         } else {
             printf("[WARN] CoreSendChain: %s (co_send_text=0x%llx send_text=0x%llx)\n",
                    cc.err, (unsigned long long)cc.co_send_text, (unsigned long long)cc.send_text);
+        }
+        CgiEngineInfo ce = resolve_cgi_engine();
+        if (ce.ok) {
+            printf("[ OK ] CgiEngine (Raw-PB Dispatch)\n");
+            printf("       AsyncSendRequest=0x%llx SendCgiCore=0x%llx CgiTaskInit=0x%llx\n",
+                   (unsigned long long)ce.async_send_req, (unsigned long long)ce.send_cgi_core,
+                   (unsigned long long)ce.cgi_task_init);
+            printf("       AutoBuf(w/p/l)=0x%llx/0x%llx/0x%llx AccCtxRaw=0x%llx DevId=0x%llx\n",
+                   (unsigned long long)ce.autobuf_write, (unsigned long long)ce.autobuf_ptr,
+                   (unsigned long long)ce.autobuf_len, (unsigned long long)ce.get_account_ctx_raw,
+                   (unsigned long long)ce.get_device_id);
+        } else {
+            printf("[WARN] CgiEngine: %s\n", ce.err);
         }
     }
     (void)bad;

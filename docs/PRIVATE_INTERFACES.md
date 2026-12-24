@@ -261,3 +261,60 @@ r2 -q -n -a arm -b 64 -c "s 0x8e58000+0x42f9ec0; pd 80" "/Applications/WeChat.ap
 # 4. 查看 MultiMediaDyn.framework 导出媒体编解码接口
 nm -gU "/Applications/WeChat.app/Contents/Frameworks/MultiMediaDyn.framework/MultiMediaDyn"
 ```
+
+---
+
+## 7. 非协程 Raw-PB CGI 分发引擎（`SendCgiCore` + 24+ 私有 CGI 接口）
+
+### 7.1 `SendCgiCore` 底层机制（无需 `zcoro` 协程上下文）
+
+逆向 `AsyncSendRequest`（4.2.2 build `270855` VA `0x3f17328` / `270857` VA `0x3fbaf68`）证实，微信所有业务请求最终均同步入队到 `AccountContext->vt[3]()`（`CgiClient*`）的 **`SendCgiCore`**：
+
+- `CgiClient::SendCgiCore(cgi_client, nullptr, &CgiConfig, &tag, &CgiOpts, &std_fn_cb, task_builder_fn)`
+  - `270855` VA：`0x3f17154`｜`270857` VA：`0x3fbad94`
+- **自愈动态解析 Chain (`resolve_cgi_engine()`)**：
+  1. 扫描 `"AsyncSendRequest"` + `"mm_cgi.h"` 字符串所在 `SendMsg`/`Pat` 包装函数 → 提取 `BL SendCgiCore`。
+  2. 解析 `SendCgiCore` 内部第二个 `BL` → `CgiTaskBase_init` (`0x3f1a478` / `0x3fbe0b8`)。
+  3. 扫描 `CgiTask` vtable `[2]`/`[3]`（`Req2Buf` / `Buf2Resp`）提取 `AutoBuffer`（`write`/`ptr`/`len`：`0x3f28408`/`0x3f2846c`/`0x3f284ac`）。
+  4. 提取 `AccountContext` 裸指针 getter `sub_3F5C4A4` (`0x40000e4`) 与 `GetDeviceId` (`0x3f630fc` / `0x4006d3c`，ARM64 `X8` sret)。
+- **`BaseRequest`（Field 1）与 `self_wxid` 内存提取**：
+  - `info = ctx->vt[2]()`（`+16`）、`cgi_client = ctx->vt[3]()`（`+24`）、`uin = ctx->vt[4]()`（`+32`）、`self_wxid = *(const std::string*)ctx->vt[5]()`（`+40`）；
+  - `client_ver = *(int32_t*)(info + 0x60)`，`dev_type = *(std::string*)(info + 0x88)`，`dev_id = GetDeviceId(info)`（16B）。
+- **`RawPbCgiTask` 虚表桥接**：
+  - 构造带完整 128 字节 `CgiTaskBase` 头部与自建 16 槽虚表（`Req2Buf` 从 `req_wire` 写入 `AutoBuffer`，`Buf2Resp` 拷出加密解包后的 Protobuf 响应字节）的对象，挂载堆分配 `std::function<void(CgiTask*, int, int)>` 并用 `dispatch_semaphore_t` 同步返回。
+
+### 7.2 已逆向并暴露 HTTP 接口的业务 CGI 清单（共 21 个业务 CGI + 通用 `/api/rawcgi`）
+
+| 分类 | HTTP 接口 | `wechat.dylib` CGI URI | `cmdid` (270855/270857) | 核心 Protobuf Request 结构 |
+|---|---|---|---:|---|
+| 通用 | `POST /api/rawcgi` | 任意 `/cgi-bin/...` | 动态按 URI 自愈或传参 | `[1:BaseRequest]` + 自定义 Wire Base64 |
+| 互动 | `POST /api/pat` | `/cgi-bin/micromsg-bin/sendpat` | `849` | `1:BaseRequest, 2:from, 3:chat, 4:patted, 5:client_msg_id, 6:scene` |
+| 撤回 | `POST /api/revoke` | `/cgi-bin/micromsg-bin/batchrevokemsg` / `revokemsg` | `24609` / `594` | `2:from, 3:chat, 4:scene, 5:ts, 6:item{1:svr_id,2:cid,3:ts,4:loc}` |
+| 搜友 | `GET/POST /api/contacts/search` | `/cgi-bin/micromsg-bin/searchcontact` | `106` | `1:BaseRequest, 2:SKStr(query), 3:op_code, 5:from_scene` |
+| 全量好友列表 | `GET/POST /api/friends` | `/cgi-bin/micromsg-bin/initcontact` | `851` | **无 BaseRequest**：`1:self_wxid, 2:seq_wx, 3:seq_cr`（分页拉全量 `wxid`，可联动 `getcontact`） |
+| 底层直发消息 | `POST /api/send` (`via="cgi"` / `core` 回落) | `/cgi-bin/micromsg-bin/newsendmsg` | `522` | **无 BaseRequest**：`1:cnt, 2:item{1:SKStr(to), 2:text, 3:1, 4:ts, 5:cid}` |
+| 资料 | `POST /api/contacts/get` | `/cgi-bin/micromsg-bin/getcontact` | `182` | `1:BaseRequest, 2:cnt, 3:SKStr[], 4:tk_cnt, 5:SKStr[], 6:scene, 7:chatroom` |
+| 加友/验证 | `POST /api/contacts/verify` | `/cgi-bin/micromsg-bin/verifyuser` | `137` | `2:opcode(1add/2req/3accept/4rej), 3:1, 4:VerifyUser, 5:msg, 6:1, 7:packed scene` |
+| 删友/修改 | `POST /api/contacts/delete` / `oplog` | `/cgi-bin/micromsg-bin/oplog` | `681` | **无 BaseRequest**：`1:CmdList{1:1, 2:CmdItem{1:cmd_id(7删友/27改群名/48改群昵称/2改联系人), 2:SKBuf}}` |
+| 建群 | `POST /api/chatrooms/create` | `/cgi-bin/micromsg-bin/createchatroom` | `119` | `1:BaseRequest, 2:SKStr(topic), 3:cnt, 4:MemberReq[]` |
+| 加人 | `POST /api/chatrooms/members/add` | `/cgi-bin/micromsg-bin/addchatroommember` | `120` | `1:BaseRequest, 2:cnt, 3:MemberReq[], 4:SKStr(room)` |
+| 邀请 | `POST /api/chatrooms/members/invite` | `/cgi-bin/micromsg-bin/invitechatroommember` | `610` | `1:BaseRequest, 2:cnt, 3:MemberReq[], 4:SKStr(room), 5:scene, 6:reason` |
+| 踢人 | `POST /api/chatrooms/members/delete` | `/cgi-bin/micromsg-bin/delchatroommember` | `179` | `1:BaseRequest, 2:cnt, 3:DelMemberReq[], 4:room, 5:scene` |
+| 审批进群 | `POST /api/chatrooms/members/approve` | `/cgi-bin/micromsg-bin/approveaddchatroommember` | `774` | **无 BaseRequest**：`1:room, 2:ticket, 3:inviter, 4:usernames[]` |
+| 群公告 | `POST /api/chatrooms/announcement` | `/cgi-bin/micromsg-bin/setchatroomannouncement` | `993` | `1:BaseRequest, 2:room, 3:announcement, 4:flag, 5:xml, 6:is_save` |
+| 群详情 | `GET/POST /api/chatrooms/detail` | `/cgi-bin/micromsg-bin/getchatroominfodetail` | `223` | `1:BaseRequest, 2:room` |
+| 发朋友圈 | `POST /api/sns/post` | `/cgi-bin/micromsg-bin/mmsnspost` | `209` | `1:BaseRequest, 2:SKBuf(<TimelineObject> XML), 5:privacy, 7:client_id` |
+| 点赞/评论 | `POST /api/sns/like` / `comment` | `/cgi-bin/micromsg-bin/mmsnscomment` | `213` | `1:BaseRequest, 2:SnsActionGroup{1:id, 2:pid, 3:SnsAction(type=1赞/2评), 5:cid}` |
+| 删赞/删评 | `POST /api/sns/op` | `/cgi-bin/micromsg-bin/mmsnsobjectop` | `218` | `1:BaseRequest, 2:1, 3:SnsObjectOp{1:id, 2:op(1删/2私密/3公开/4删评/5取消赞), 3:ext}` |
+| 朋友圈流 | `GET/POST /api/sns/timeline` / `userpage` / `detail` | `mmsnstimeline` / `mmsnsuserpage` / `mmsnsobjectdetail` | `211` / `212` / `210` | 分页游标 `max_id` / `username` / `sns_id` |
+| 视频号 | `POST /api/finder/call` | `finderinit` / `findersync` / `finderuserpagepreview` | `3930` / `3565` / `6611` | `BaseRequest` + `FinderBaseRequest{1:userver}` + 业务参数 |
+| 公众号文章 | `POST /api/biz/appmsg` | `/cgi-bin/mmbiz-bin/batchgetappmsg` | `2594` | `1:BaseRequest, 2:url[], 6:scene, 7:subscene` |
+
+### 7.3 转账与红包 CGI（仅静态协议边界记录，不实现自动支付绕过）
+
+从 `__cstring` 内置路由表（VA `0x772d606`–`0x773690e` 等）提取到微信支付域独立路由（`short.pay.weixin.qq.com` / `short.snspay.wechatpay.cn`）：
+- 转账与收款：`/cgi-bin/mmpay-bin/transferplaceorder`（reqid `616`）、`transferoperation`（`614`）、`transferquery`（`613`）、`transferresendmsg`（`611`）；
+- 红包：`/cgi-bin/mmpay-bin/hongbao`、`receivewxhb`、`openwxhb`、`qrydetailwxhb`、`qrylistwxhb`（`627`）、`sharewxhb`；
+- 支付密码与令牌校验：`/cgi-bin/mmpay-bin/tenpay/checkpwd`（`360`）、`authen`（`407`）、`verify`（`417`）、`getpaypwdtoken`（`411`）、`gendigitalcert`（`378`）。
+
+> 安全边界说明：资金交易链路强依赖设备安全证书（`digitalcert`）、用户实时交互支付密码/TouchID 签权令牌（`paypwdtoken`）与风控上行签名；本项目**仅静态记录**上述 URI 与路由信息，不提供、不封装任何绕过支付密码或自动资金划转的能力。

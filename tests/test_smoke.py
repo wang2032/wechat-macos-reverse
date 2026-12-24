@@ -293,9 +293,31 @@ class FakeAgentCase(unittest.TestCase):
                     req = _j.loads(buf.split(b"\n")[0] or b"{}")
                     op = req.get("op")
                     data = {"pid": 4242, "version": "4.2.0", "object_ready": True,
-                            "core_ok": True, "via": req.get("via") or "slot",
+                            "core_ok": True, "cgi_ok": True, "via": req.get("via") or "slot",
+                            "echo_op": op,
+                            "echo_action": req.get("action"),
+                            "echo_req": req,
                             "req_wxid": req.get("wxid"),
                             "chars": len(req.get("text") or "")}
+                    if op == "friends":
+                        data.update({"self_wxid": "wxid_self", "seq_wx": 1, "seq_cr": 1,
+                                     "continue": 0, "count": 2,
+                                     "wxids": ["wxid_alice", "123@chatroom"]})
+                    elif op == "rawcgi" and req.get("uri") == "/cgi-bin/micromsg-bin/batchgetcontactbriefinfo":
+                        import base64 as _b64
+                        def _pv(v):
+                            b=bytearray()
+                            while True:
+                                c=v&0x7f;v>>=7
+                                if v: c|=0x80
+                                b.append(c)
+                                if not v: break
+                            return bytes(b)
+                        def _ps(f, s): eb=s.encode(); return _pv((f<<3)|2)+_pv(len(eb))+eb
+                        def _pm(f, m): return _pv((f<<3)|2)+_pv(len(m))+m
+                        mc = _pm(1, _ps(1, "wxid_alice")) + _pm(2, _ps(1, "Alice")) + _pm(10, _ps(1, "测试好友"))
+                        item = _ps(1, "wxid_alice") + _pm(3, mc)
+                        data["resp_b64"] = _b64.b64encode(_pm(2, item)).decode()
                     conn.sendall((_j.dumps({"id": req.get("id"), "ok": True,
                                             "code": 0, "data": data}) + "\n").encode())
 
@@ -375,6 +397,72 @@ class FakeAgentCase(unittest.TestCase):
         self.assertEqual(d4["chars"], 2)
         d5 = A.send("文件传输助手", "hi", switch_chat=True, via="slot")
         self.assertEqual(d5["via"], "slot")
+
+    def test_cgi_batch1_2_3_http_and_agent_ops(self):
+        from wxr import agent as A
+        # Batch 1: rawcgi, pat, revoke
+        c, j = self._req("/api/rawcgi", {"uri": "/cgi-bin/micromsg-bin/sendpat", "cmdid": 849})
+        self.assertEqual((c, j["echo_op"]), (200, "rawcgi"))
+        c, j = self._req("/api/pat", {"chat": "123@chatroom", "patted": "wxid_a"})
+        self.assertEqual((c, j["echo_op"], j["echo_req"]["patted"]), (200, "pat", "wxid_a"))
+        c, j = self._req("/api/revoke", {"chat": "filehelper", "svr_msg_id": 999888777})
+        self.assertEqual((c, j["echo_op"], j["echo_req"]["svr_msg_id"]), (200, "revoke", 999888777))
+
+        # Batch 2: contact search/get/verify/delete + chatroom management
+        c, j = self._req("/api/contacts/search", {"query": "alice"})
+        self.assertEqual((c, j["echo_op"], j["echo_req"]["query"]), (200, "search_contact", "alice"))
+        c, j = self._req("/api/contacts/get", {"wxids": ["wxid_1", "wxid_2"]})
+        self.assertEqual((c, j["echo_op"]), (200, "get_contact"))
+        c, j = self._req("/api/contacts/verify", {"wxid": "v3_abc", "action": "accept", "ticket": "v4_tk"})
+        self.assertEqual((c, j["echo_op"], j["echo_action"]), (200, "verifyuser", "accept"))
+        c, j = self._req("/api/contacts/delete", {"wxid": "wxid_dead"})
+        self.assertEqual((c, j["echo_op"], j["echo_req"]["wxid"]), (200, "del_contact", "wxid_dead"))
+        c, j = self._req("/api/oplog", {"action": "mod_chatroom_topic", "chatroom": "1@chatroom", "topic": "New"})
+        self.assertEqual((c, j["echo_op"], j["echo_action"]), (200, "oplog", "mod_chatroom_topic"))
+
+        for path, body, want_act in [
+            ("/api/chatrooms/create", {"members": ["wxid_1", "wxid_2"], "topic": "Room"}, "create"),
+            ("/api/chatrooms/members/add", {"chatroom": "1@chatroom", "members": ["wxid_3"]}, "add_member"),
+            ("/api/chatrooms/members/invite", {"chatroom": "1@chatroom", "members": ["wxid_3"]}, "invite_member"),
+            ("/api/chatrooms/members/delete", {"chatroom": "1@chatroom", "members": ["wxid_3"]}, "del_member"),
+            ("/api/chatrooms/members/approve", {"chatroom": "1@chatroom", "ticket": "tk", "inviter": "wxid_i"}, "approve"),
+            ("/api/chatrooms/topic", {"chatroom": "1@chatroom", "topic": "NewTitle"}, "mod_topic"),
+            ("/api/chatrooms/announcement", {"chatroom": "1@chatroom", "announcement": "hi"}, "set_announcement"),
+            ("/api/chatrooms/detail", {"chatroom": "1@chatroom"}, "info_detail"),
+        ]:
+            c, j = self._req(path, body)
+            self.assertEqual((c, j["echo_op"], j["echo_action"]), (200, "chatroom", want_act))
+
+        # Batch 3: SNS + Finder + Biz
+        c, j = self._req("/api/sns/post", {"text": "hello moments"})
+        self.assertEqual((c, j["echo_op"], j["echo_req"]["text"]), (200, "sns_post", "hello moments"))
+        c, j = self._req("/api/sns/like", {"id": 1234567890})
+        self.assertEqual((c, j["echo_op"], j["echo_action"]), (200, "sns_comment", "like"))
+        c, j = self._req("/api/sns/comment", {"id": 1234567890, "content": "nice"})
+        self.assertEqual((c, j["echo_op"], j["echo_action"]), (200, "sns_comment", "comment"))
+        c, j = self._req("/api/sns/op", {"id": 1234567890, "action": "delete"})
+        self.assertEqual((c, j["echo_op"], j["echo_action"]), (200, "sns_op", "delete"))
+        c, j = self._req("/api/sns/timeline")
+        self.assertEqual((c, j["echo_op"], j["echo_action"]), (200, "sns_feed", "timeline"))
+        c, j = self._req("/api/sns/userpage?username=wxid_u")
+        self.assertEqual((c, j["echo_op"], j["echo_action"]), (200, "sns_feed", "userpage"))
+        c, j = self._req("/api/sns/detail?id=1234567890")
+        self.assertEqual((c, j["echo_op"], j["echo_action"]), (200, "sns_feed", "detail"))
+        c, j = self._req("/api/finder/call", {"action": "finderinit"})
+        self.assertEqual((c, j["echo_op"], j["echo_action"]), (200, "finder_biz", "finderinit"))
+        c, j = self._req("/api/biz/appmsg", {"url": "https://mp.weixin.qq.com/s/test"})
+        self.assertEqual((c, j["echo_op"], j["echo_action"]), (200, "finder_biz", "batchgetappmsg"))
+        # Validation checks return 400
+        self.assertEqual(self._req("/api/sns/comment", {"id": 123})[0], 400)
+        self.assertEqual(self._req("/api/chatrooms/create", {})[0], 400)
+        self.assertEqual(A.rawcgi("/cgi-bin/micromsg-bin/sendpat", 849)["echo_op"], "rawcgi")
+
+        c, j = self._req("/api/friends?kind=friend&detail=0")
+        self.assertEqual((c, j["count"], j["wxids"]), (200, 1, ["wxid_alice"]))
+        c, j = self._req("/api/friends?kind=friend&detail=1&q=%E6%B5%8B%E8%AF%95&refresh=1")
+        self.assertEqual((c, j["count"], j["wxids"], j["friends"][0]["remark"]), (200, 1, ["wxid_alice"], "测试好友"))
+        c, j = self._req("/api/send", {"chat": "filehelper", "text": "cgi", "via": "cgi"})
+        self.assertEqual((c, j["via"]), (200, "cgi"))
 
 
 if __name__ == "__main__":

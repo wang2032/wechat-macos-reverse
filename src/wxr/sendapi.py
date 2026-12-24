@@ -67,6 +67,226 @@ def _http_code(code: int) -> int:
     return {7: 503, 1: 400, 2: 404, 3: 409, 4: 500, 6: 409}.get(code, 502)
 
 
+def _maybe_wxid(val: str) -> str:
+    if not val:
+        return ""
+    if val in ("filehelper",) or val.endswith("@chatroom") or val.startswith(("wxid_", "gh_")):
+        return val
+    return _resolve_wxid_safe(val) or val
+
+
+def _pb_fields(buf: bytes) -> list[tuple[int, int, int | bytes]]:
+    out, i, n = [], 0, len(buf)
+    def rv():
+        nonlocal i
+        v = s = 0
+        while i < n:
+            c = buf[i]; i += 1
+            v |= (c & 0x7F) << s
+            if not (c & 0x80):
+                return v
+            s += 7
+        return v
+    while i < n:
+        k = rv()
+        f, wt = k >> 3, k & 7
+        if wt == 0:
+            out.append((f, 0, rv()))
+        elif wt == 2:
+            ln = rv()
+            out.append((f, 2, buf[i:i + ln]))
+            i += ln
+        elif wt == 1:
+            i += 8
+        elif wt == 5:
+            i += 4
+        else:
+            break
+    return out
+
+
+def _sk_str(raw: bytes) -> str:
+    for f, wt, val in _pb_fields(raw):
+        if f == 1 and wt == 2 and isinstance(val, bytes):
+            return val.decode("utf-8", "replace")
+    return ""
+
+
+def _parse_modcontact_bytes(val: bytes) -> dict:
+    c = {"wxid": "", "nickname": "", "remark": "", "py_initial": "",
+         "quan_pin": "", "sex": 0, "country": "", "headimg": "", "small_headimg": ""}
+    for cf, cwt, cval in _pb_fields(val):
+        if cf == 1 and cwt == 2:
+            c["wxid"] = _sk_str(cval)  # type: ignore[arg-type]
+        elif cf == 2 and cwt == 2:
+            c["nickname"] = _sk_str(cval)  # type: ignore[arg-type]
+        elif cf == 3 and cwt == 2:
+            c["py_initial"] = _sk_str(cval)  # type: ignore[arg-type]
+        elif cf == 4 and cwt == 2:
+            c["quan_pin"] = _sk_str(cval)  # type: ignore[arg-type]
+        elif cf == 5 and cwt == 0:
+            c["sex"] = int(cval)  # type: ignore[arg-type]
+        elif cf == 10 and cwt == 2:
+            c["remark"] = _sk_str(cval)  # type: ignore[arg-type]
+        elif cf == 38 and cwt == 2 and isinstance(cval, bytes):
+            c["country"] = cval.decode("utf-8", "replace")
+        elif cf == 39 and cwt == 2 and isinstance(cval, bytes):
+            c["headimg"] = cval.decode("utf-8", "replace")
+        elif cf == 40 and cwt == 2 and isinstance(cval, bytes):
+            c["small_headimg"] = cval.decode("utf-8", "replace")
+    return c
+
+
+def _parse_modcontacts(resp_b64: str) -> dict[str, dict]:
+    import base64 as _b64
+    if not resp_b64:
+        return {}
+    raw = _b64.b64decode(resp_b64)
+    contacts: dict[str, dict] = {}
+    for f, wt, val in _pb_fields(raw):
+        if f != 3 or wt != 2 or not isinstance(val, bytes):
+            continue
+        c = _parse_modcontact_bytes(val)
+        if c["wxid"]:
+            contacts[c["wxid"]] = c
+    return contacts
+
+
+def _parse_briefcontacts(resp_b64: str) -> dict[str, dict]:
+    import base64 as _b64
+    if not resp_b64:
+        return {}
+    raw = _b64.b64decode(resp_b64)
+    contacts: dict[str, dict] = {}
+    for f, wt, val in _pb_fields(raw):
+        if f != 2 or wt != 2 or not isinstance(val, bytes):
+            continue
+        for sf, swt, sval in _pb_fields(val):
+            if sf == 3 and swt == 2 and isinstance(sval, bytes):
+                c = _parse_modcontact_bytes(sval)
+                if c["wxid"]:
+                    contacts[c["wxid"]] = c
+    return contacts
+
+
+def _pb_varint(v: int) -> bytes:
+    b = bytearray()
+    while True:
+        c = v & 0x7F
+        v >>= 7
+        if v:
+            c |= 0x80
+        b.append(c)
+        if not v:
+            break
+    return bytes(b)
+
+
+def _pb_str_bytes(field: int, s: str) -> bytes:
+    eb = s.encode("utf-8")
+    return _pb_varint((field << 3) | 2) + _pb_varint(len(eb)) + eb
+
+
+_FRIENDS_CACHE: dict = {"ts": 0.0, "sock": "", "self_wxid": "", "seq_wx": 0,
+                        "seq_cr": 0, "continue": 0, "wxids": [], "info": {}}
+
+
+def _wxid_kind(u: str) -> str:
+    if u.endswith("@chatroom"):
+        return "chatroom"
+    if u.startswith("gh_"):
+        return "official"
+    if u in ("filehelper", "weixin", "fmessage", "medianote", "floatbottle", "qmessage", "qqmail", "tmessage", "newsapp"):
+        return "system"
+    return "friend"
+
+
+def _fetch_friends_via_cgi(seq_wx: int = 0, seq_cr: int = 0, max_pages: int = 25,
+                           detail: bool = True, kind: str = "all",
+                           q: str = "", limit: int = 50, refresh: bool = False):
+    import base64 as _b64
+    sock_key = str(A.sock_path())
+    now = time.time()
+    use_cache = (not refresh and seq_wx == 0 and seq_cr == 0
+                 and _FRIENDS_CACHE["sock"] == sock_key
+                 and now - _FRIENDS_CACHE["ts"] < 120.0
+                 and _FRIENDS_CACHE["wxids"])
+    if use_cache:
+        d = _FRIENDS_CACHE
+    else:
+        d, err = _agent("friends", timeout=40.0, seq_wx=seq_wx, seq_cr=seq_cr, max_pages=max_pages)
+        if d is None:
+            return None, err
+        if seq_wx == 0 and seq_cr == 0:
+            prev_info = _FRIENDS_CACHE["info"] if _FRIENDS_CACHE["sock"] == sock_key and not refresh else {}
+            _FRIENDS_CACHE.update({
+                "ts": now, "sock": sock_key, "self_wxid": d.get("self_wxid", ""),
+                "seq_wx": d.get("seq_wx", 0), "seq_cr": d.get("seq_cr", 0),
+                "continue": d.get("continue", 0), "wxids": d.get("wxids") or [],
+                "info": dict(prev_info),
+            })
+
+    wxids = d.get("wxids") or []
+    filtered = [u for u in wxids if kind == "all" or _wxid_kind(u) == kind]
+    slice_cap = len(filtered) if (q and detail) else min(len(filtered), max(1, limit))
+    target_wxids = filtered[:slice_cap] if detail else filtered[:max(1, limit)]
+
+    info_map: dict[str, dict] = _FRIENDS_CACHE["info"] if _FRIENDS_CACHE["sock"] == sock_key else {}
+    if detail and target_wxids:
+        missing = [u for u in target_wxids if u not in info_map]
+        for i in range(0, len(missing), 80):
+            batch = missing[i:i + 80]
+            req_raw = b"".join(_pb_str_bytes(1, u) for u in batch)
+            gd, _ = _agent("rawcgi", timeout=25.0,
+                           uri="/cgi-bin/micromsg-bin/batchgetcontactbriefinfo",
+                           cmdid=945,
+                           req_b64=_b64.b64encode(req_raw).decode(),
+                           with_basereq=0)
+            parsed = _parse_briefcontacts(gd["resp_b64"]) if (gd and gd.get("resp_b64")) else {}
+            if parsed:
+                info_map.update(parsed)
+            else:
+                for j in range(0, len(batch), 20):
+                    sub = batch[j:j + 20]
+                    gd2, _ = _agent("get_contact", timeout=25.0, wxids=sub)
+                    if gd2 and gd2.get("resp_b64"):
+                        info_map.update(_parse_modcontacts(gd2["resp_b64"]))
+
+    items = []
+    ql = (q or "").strip().lower()
+    for u in target_wxids:
+        meta = info_map.get(u, {})
+        row = {
+            "wxid": u,
+            "kind": _wxid_kind(u),
+            "nickname": meta.get("nickname", ""),
+            "remark": meta.get("remark", ""),
+            "country": meta.get("country", ""),
+            "py_initial": meta.get("py_initial", ""),
+            "sex": meta.get("sex", 0),
+            "headimg": meta.get("small_headimg") or meta.get("headimg", ""),
+        }
+        if ql:
+            hay = f"{u} {row['nickname']} {row['remark']} {row['py_initial']}".lower()
+            if ql not in hay:
+                continue
+        items.append(row)
+        if len(items) >= max(1, limit):
+            break
+
+    return {
+        "source": "cgi:initcontact+batchgetcontactbriefinfo" if detail else "cgi:initcontact",
+        "self_wxid": d.get("self_wxid", ""),
+        "seq_wx": d.get("seq_wx", 0),
+        "seq_cr": d.get("seq_cr", 0),
+        "continue": d.get("continue", 0),
+        "total": len(filtered),
+        "count": len(items),
+        "wxids": [x["wxid"] for x in items],
+        "friends": items,
+    }, None
+
+
 def _receipt(chat: str, text: str):
     """回查 DB 确认落库；没配置密钥/读不了就返回 None。"""
     try:
@@ -278,7 +498,59 @@ class H(BaseHTTPRequestHandler):
                                    "hint": "读消息需要 wxr init 配好账号密钥"}, 409)
         if path == "/api/events":
             return self._sse(qs)
+        if path == "/api/friends":
+            data, err = _fetch_friends_via_cgi(
+                seq_wx=int(qs.get("seq_wx") or 0),
+                seq_cr=int(qs.get("seq_cr") or 0),
+                max_pages=int(qs.get("max_pages") or 25),
+                detail=qs.get("detail", "1") not in ("0", "false", "no"),
+                kind=(qs.get("kind") or "all").strip(),
+                q=qs.get("q") or "",
+                limit=int(qs.get("limit") or 50),
+                refresh=qs.get("refresh", "0") in ("1", "true", "yes"),
+            )
+            if err:
+                return self._json({"ok": False, **err}, _http_code(err["code"]))
+            return self._json({"ok": True, **data})
+        if path == "/api/contacts/search":
+            q = qs.get("q") or qs.get("query") or qs.get("wxid") or ""
+            if not q:
+                return self._json({"ok": False, "error": "缺 q/query"}, 400)
+            return self._call_agent("search_contact", query=q,
+                                    op_code=int(qs.get("op_code") or 0),
+                                    from_scene=int(qs.get("from_scene") or 1))
+        if path == "/api/chatrooms/detail":
+            room = _maybe_wxid(qs.get("chatroom") or qs.get("chat") or "")
+            if not room:
+                return self._json({"ok": False, "error": "缺 chatroom"}, 400)
+            return self._call_agent("chatroom", action="info_detail", chatroom=room)
+        if path == "/api/sns/timeline":
+            return self._call_agent(
+                "sns_feed", action="timeline",
+                max_id=int(qs.get("max_id") or 0),
+                min_filter_id=int(qs.get("min_filter_id") or 0),
+                first_page_md5=qs.get("first_page_md5") or "",
+                last_request_time=int(qs.get("last_request_time") or 0))
+        if path == "/api/sns/userpage":
+            u = _maybe_wxid(qs.get("username") or qs.get("wxid") or "")
+            return self._call_agent(
+                "sns_feed", action="userpage", username=u,
+                max_id=int(qs.get("max_id") or 0),
+                first_page_md5=qs.get("first_page_md5") or "",
+                source=int(qs.get("source") or 0))
+        if path == "/api/sns/detail":
+            sid = int(qs.get("id") or qs.get("sns_id") or 0)
+            if not sid:
+                return self._json({"ok": False, "error": "缺 id"}, 400)
+            return self._call_agent("sns_feed", action="detail", id=sid,
+                                    group_detail=int(qs.get("group_detail") or 0))
         return self._json({"ok": False, "error": "无此接口"}, 404)
+
+    def _call_agent(self, op: str, timeout: float = 30.0, **params):
+        data, err = _agent(op, timeout=timeout, **params)
+        if err:
+            return self._json({"ok": False, **err}, _http_code(err["code"]))
+        return self._json({"ok": True, **data})
 
     def _sse(self, qs):
         chat = qs.get("chat", "")
@@ -430,7 +702,7 @@ class H(BaseHTTPRequestHandler):
                 chat, text = (b.get("chat") or "").strip(), b.get("text") or ""
                 wxid = (b.get("wxid") or "").strip()
                 via = (b.get("via") or "core").strip()
-                if via not in ("core", "auto", "slot", "key"):
+                if via not in ("core", "cgi", "auto", "slot", "key"):
                     return self._json({"ok": False, "error": f"不支持的 via: {via}"}, 400)
                 if not (chat or wxid) or not text:
                     return self._json({"ok": False, "error": "缺 chat/wxid 或 text"}, 400)
@@ -448,6 +720,252 @@ class H(BaseHTTPRequestHandler):
             if op == "send" and not params["dry"]:
                 out["receipt"] = _receipt(params["chat"], params["text"])
             return self._json(out)
+        body = b
+        if path == "/api/friends":
+            data, err = _fetch_friends_via_cgi(
+                seq_wx=int(b.get("seq_wx") or 0),
+                seq_cr=int(b.get("seq_cr") or 0),
+                max_pages=int(b.get("max_pages") or 25),
+                detail=bool(b.get("detail", True)),
+                kind=(b.get("kind") or "all").strip(),
+                q=b.get("q") or "",
+                limit=int(b.get("limit") or 50),
+                refresh=bool(b.get("refresh", False)),
+            )
+            if err:
+                return self._json({"ok": False, **err}, _http_code(err["code"]))
+            return self._json({"ok": True, **data})
+        if path == "/api/rawcgi":
+            if not body.get("uri"):
+                return self._json({"ok": False, "error": "缺 uri"}, 400)
+            return self._call_agent(
+                "rawcgi", uri=body["uri"], cmdid=int(body.get("cmdid") or 0),
+                req_b64=body.get("req_b64") or "",
+                with_basereq=int(body.get("with_basereq", 1)),
+                scene=int(body.get("scene") or 0))
+        if path == "/api/pat":
+            patted = _maybe_wxid(body.get("patted") or body.get("to") or body.get("wxid") or "")
+            chat = _maybe_wxid(body.get("chat") or patted)
+            if not chat or not patted:
+                return self._json({"ok": False, "error": "缺 chat 或 patted"}, 400)
+            kw = {"chat": chat, "patted": patted}
+            if body.get("from"):
+                kw["from"] = body["from"]
+            if body.get("client_msg_id"):
+                kw["client_msg_id"] = body["client_msg_id"]
+            if "scene" in body:
+                kw["scene"] = int(body["scene"])
+            return self._call_agent("pat", **kw)
+        if path == "/api/revoke":
+            chat = _maybe_wxid(body.get("chat") or body.get("to") or "")
+            svr_id = int(body.get("svr_msg_id") or body.get("new_msg_id") or 0)
+            if not chat or not svr_id:
+                return self._json({"ok": False, "error": "缺 chat 或 svr_msg_id"}, 400)
+            kw = {
+                "chat": chat, "svr_msg_id": svr_id,
+                "local_id": int(body.get("local_id") or 0),
+                "create_time": int(body.get("create_time") or 0),
+                "batch": 1 if body.get("batch", True) else 0,
+            }
+            if body.get("from"):
+                kw["from"] = body["from"]
+            if body.get("client_msg_id"):
+                kw["client_msg_id"] = body["client_msg_id"]
+            if "scene" in body:
+                kw["scene"] = int(body["scene"])
+            return self._call_agent("revoke", **kw)
+        if path == "/api/friends":
+            data, err = _fetch_friends_via_cgi(
+                seq_wx=int(qs.get("seq_wx") or 0),
+                seq_cr=int(qs.get("seq_cr") or 0),
+                max_pages=int(qs.get("max_pages") or 25),
+                detail=qs.get("detail", "1") not in ("0", "false", "no"),
+                kind=(qs.get("kind") or "all").strip(),
+                q=qs.get("q") or "",
+                limit=int(qs.get("limit") or 50),
+                refresh=qs.get("refresh", "0") in ("1", "true", "yes"),
+            )
+            if err:
+                return self._json({"ok": False, **err}, _http_code(err["code"]))
+            return self._json({"ok": True, **data})
+        if path == "/api/contacts/search":
+            q = body.get("query") or body.get("q") or body.get("wxid") or ""
+            if not q:
+                return self._json({"ok": False, "error": "缺 query"}, 400)
+            return self._call_agent("search_contact", query=q,
+                                    op_code=int(body.get("op_code") or 0),
+                                    from_scene=int(body.get("from_scene") or 1))
+        if path == "/api/contacts/get":
+            wxids = body.get("wxids") or body.get("wxid") or ""
+            if isinstance(wxids, list):
+                wxids = [_maybe_wxid(x) for x in wxids]
+            else:
+                wxids = _maybe_wxid(str(wxids))
+            if not wxids:
+                return self._json({"ok": False, "error": "缺 wxid/wxids"}, 400)
+            return self._call_agent(
+                "get_contact", wxids=wxids,
+                ticket=body.get("ticket") or "",
+                chatroom=_maybe_wxid(body.get("chatroom") or ""),
+                scene=int(body.get("scene") or 0))
+        if path == "/api/contacts/verify":
+            wxid = _maybe_wxid(body.get("wxid") or body.get("to") or body.get("value") or "")
+            if not wxid:
+                return self._json({"ok": False, "error": "缺 wxid"}, 400)
+            kw = {
+                "wxid": wxid, "action": body.get("action") or "request",
+                "ticket": body.get("ticket") or body.get("v4") or "",
+                "antispam_ticket": body.get("antispam_ticket") or "",
+                "content": body.get("content") or body.get("hello") or "",
+                "chatroom": _maybe_wxid(body.get("chatroom") or ""),
+                "source_username": body.get("source_username") or "",
+                "source_nickname": body.get("source_nickname") or "",
+            }
+            if "opcode" in body:
+                kw["opcode"] = int(body["opcode"])
+            if "scene" in body:
+                kw["scene"] = int(body["scene"])
+            return self._call_agent("verifyuser", **kw)
+        if path == "/api/contacts/delete":
+            wxid = _maybe_wxid(body.get("wxid") or body.get("to") or "")
+            if not wxid:
+                return self._json({"ok": False, "error": "缺 wxid"}, 400)
+            return self._call_agent("del_contact", wxid=wxid)
+        if path == "/api/oplog":
+            return self._call_agent(
+                "oplog", action=body.get("action") or "",
+                cmd_id=int(body.get("cmd_id") or 0),
+                cmd_buf_b64=body.get("cmd_buf_b64") or "",
+                wxid=_maybe_wxid(body.get("wxid") or ""),
+                chatroom=_maybe_wxid(body.get("chatroom") or body.get("chat") or ""),
+                topic=body.get("topic") or "",
+                display_name=body.get("display_name") or "")
+        if path == "/api/chatrooms/create":
+            members = [_maybe_wxid(x) for x in (body.get("members") or body.get("wxids") or [])]
+            if not members:
+                return self._json({"ok": False, "error": "缺 members"}, 400)
+            return self._call_agent("chatroom", action="create", members=members,
+                                    topic=body.get("topic") or "")
+        if path in ("/api/chatrooms/members/add", "/api/chatrooms/members/invite",
+                    "/api/chatrooms/members/delete"):
+            act = {"add": "add_member", "invite": "invite_member",
+                   "delete": "del_member"}[path.rsplit("/", 1)[-1]]
+            room = _maybe_wxid(body.get("chatroom") or body.get("chat") or "")
+            members = body.get("members") or body.get("wxids") or body.get("wxid") or []
+            if isinstance(members, str):
+                members = [members]
+            members = [_maybe_wxid(x) for x in members]
+            if not room or not members:
+                return self._json({"ok": False, "error": "缺 chatroom 或 members"}, 400)
+            kw = {"action": act, "chatroom": room, "members": members}
+            if "scene" in body:
+                kw["scene"] = int(body["scene"])
+            if "invite_scene" in body:
+                kw["invite_scene"] = int(body["invite_scene"])
+            if body.get("reason"):
+                kw["reason"] = body["reason"]
+            return self._call_agent("chatroom", **kw)
+        if path == "/api/chatrooms/members/approve":
+            room = _maybe_wxid(body.get("chatroom") or body.get("room_name") or "")
+            ticket = body.get("ticket") or ""
+            if not room or not ticket:
+                return self._json({"ok": False, "error": "缺 chatroom 或 ticket"}, 400)
+            return self._call_agent(
+                "chatroom", action="approve", chatroom=room, ticket=ticket,
+                inviter=body.get("inviter") or body.get("inviter_username") or "",
+                members=body.get("members") or body.get("wxids") or [])
+        if path == "/api/chatrooms/topic":
+            room = _maybe_wxid(body.get("chatroom") or body.get("chat") or "")
+            topic = body.get("topic") or body.get("name") or ""
+            if not room:
+                return self._json({"ok": False, "error": "缺 chatroom"}, 400)
+            return self._call_agent("chatroom", action="mod_topic", chatroom=room, topic=topic)
+        if path == "/api/chatrooms/announcement":
+            room = _maybe_wxid(body.get("chatroom") or body.get("chat") or "")
+            if not room:
+                return self._json({"ok": False, "error": "缺 chatroom"}, 400)
+            return self._call_agent(
+                "chatroom", action="set_announcement", chatroom=room,
+                announcement=body.get("announcement") or body.get("content") or body.get("text") or "",
+                xml_content=body.get("xml_content") or "",
+                flag=int(body.get("flag", 1)),
+                is_save=int(body.get("is_save", 1)))
+        if path == "/api/chatrooms/detail":
+            room = _maybe_wxid(body.get("chatroom") or body.get("chat") or "")
+            if not room:
+                return self._json({"ok": False, "error": "缺 chatroom"}, 400)
+            return self._call_agent("chatroom", action="info_detail", chatroom=room)
+        if path == "/api/sns/timeline":
+            return self._call_agent(
+                "sns_feed", action="timeline",
+                max_id=int(body.get("max_id") or 0),
+                min_filter_id=int(body.get("min_filter_id") or 0),
+                first_page_md5=body.get("first_page_md5") or "",
+                last_request_time=int(body.get("last_request_time") or 0))
+        if path == "/api/sns/userpage":
+            u = _maybe_wxid(body.get("username") or body.get("wxid") or "")
+            return self._call_agent(
+                "sns_feed", action="userpage", username=u,
+                max_id=int(body.get("max_id") or 0),
+                first_page_md5=body.get("first_page_md5") or "",
+                source=int(body.get("source") or 0))
+        if path == "/api/sns/detail":
+            sid = int(body.get("id") or body.get("sns_id") or 0)
+            if not sid:
+                return self._json({"ok": False, "error": "缺 id"}, 400)
+            return self._call_agent("sns_feed", action="detail", id=sid,
+                                    group_detail=int(body.get("group_detail") or 0))
+        if path == "/api/sns/post":
+            text = body.get("text") or body.get("content") or body.get("desc") or ""
+            xml = body.get("xml") or ""
+            url = body.get("url") or body.get("content_url") or ""
+            if not text and not xml and not url:
+                return self._json({"ok": False, "error": "缺 text/url/xml"}, 400)
+            return self._call_agent(
+                "sns_post", text=text, xml=xml, url=url,
+                title=body.get("title") or "",
+                privacy=int(body.get("privacy") or 0),
+                with_users=body.get("with_users") or [],
+                client_id=body.get("client_id") or "")
+        if path in ("/api/sns/like", "/api/sns/comment"):
+            sid = int(body.get("id") or body.get("sns_id") or 0)
+            if not sid:
+                return self._json({"ok": False, "error": "缺 id"}, 400)
+            act = "like" if path.endswith("/like") else (body.get("action") or "comment")
+            content = body.get("content") or body.get("text") or ""
+            if act == "comment" and not content:
+                return self._json({"ok": False, "error": "缺评论 content"}, 400)
+            return self._call_agent(
+                "sns_comment", id=sid, action=act, content=content,
+                parent_id=int(body.get("parent_id") or 0),
+                to=body.get("to") or body.get("to_username") or "",
+                reply_comment_id=int(body.get("reply_comment_id") or 0),
+                source=int(body.get("source") or 0))
+        if path == "/api/sns/op":
+            sid = int(body.get("id") or body.get("sns_id") or 0)
+            if not sid:
+                return self._json({"ok": False, "error": "缺 id"}, 400)
+            return self._call_agent(
+                "sns_op", id=sid, action=body.get("action") or "",
+                op_type=int(body.get("op_type") or 0),
+                comment_id=int(body.get("comment_id") or 0),
+                ext_b64=body.get("ext_b64") or "")
+        if path == "/api/finder/call":
+            act = body.get("action") or "findersync"
+            kw = {"action": act}
+            for k in ("userver", "selector", "scene", "key_buf_b64", "finder_username", "username"):
+                if k in body:
+                    kw[k] = body[k]
+            return self._call_agent("finder_biz", **kw)
+        if path == "/api/biz/appmsg":
+            urls = body.get("urls") or body.get("url") or []
+            if isinstance(urls, str):
+                urls = [urls]
+            if not urls:
+                return self._json({"ok": False, "error": "缺 url/urls"}, 400)
+            return self._call_agent("finder_biz", action="batchgetappmsg", urls=urls,
+                                    scene=int(body.get("scene") or 0),
+                                    subscene=int(body.get("subscene") or 0))
         return self._json({"ok": False, "error": "无此接口"}, 404)
 
 

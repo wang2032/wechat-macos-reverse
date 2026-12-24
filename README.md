@@ -1,10 +1,11 @@
 # wechat-macos-reverse
 
-**把本机微信 4.x 的聊天记录变成你能查询、能统计、能画页面的数据。**
+**把本机 macOS 微信 4.2 变成可查询、可导出、可收发、可编程调度的本地数据与协议服务。**
 
-纯本地、只读、离线：不联网、不发消息、不改微信数据。解密后的库和汇总库都在你自己机器上。
+- **读侧**：纯本地只读（APFS `cp -c` 快照 + SQLCipher 解密，不改原库）；解密库与汇总库都在你自己的机器上。
+- **写/协议侧**：通过进程内注入的 `wxagent.dylib` 对接本地 HTTP/SSE 服务 `wxr sendapi`（`:8779`），支持**免本地数据库密钥**直调文本发送、好友/群管理、朋友圈、拍一拍、撤回、视频号/公众号等 20+ 私有 CGI 接口。
 
-> 这是给自己账号做的数据工具，不是「微信客户端逆向破解」教程。只处理**你自己的**设备与账号。
+> 这是给自己账号做的数据与自动化工具，不是「微信客户端破解」教程。只处理**你自己的**设备与账号。
 
 ---
 
@@ -18,18 +19,22 @@
 | 全量汇总成单文件 SQLite | ✅ | `wxr export`（含 `build`） |
 | 可离线浏览的聊天网页 / 朋友圈页 | ✅ | `wxr html` |
 | 本地 HTTP 服务 + 三栏界面 | ✅ | `wxr web` |
-| 收发服务（控制台 + HTTP/SSE） | 🟡 | `wxr sendapi`（:8779） |
+| 收发与协议服务（控制台 + HTTP/SSE） | ✅ | `wxr sendapi`（:8779），见 [`docs/API.md`](docs/API.md) |
 | 某天「我参与过」的日报 | ✅ | `wxr digest` |
 | 增量监听新消息 | ✅ | `wxr watch` |
 | 语言画像（说话风格量化） | ✅ | `wxr persona` |
 | 回复风格 skill（喂给模型） | ✅ | `wxr skill` |
 | DSH 插件：左侧栏一页浏览 | ✅ | [`plugins/dsh`](plugins/dsh) |
 | OpenClaw 工具 `wx_chat` / `wx_digest` | ✅ | [`integrations/openclaw`](integrations/openclaw) |
-| 在微信里替人发文本消息 | 🟡 | 无 UI 内核直发（Route K）为主 + Qt 槽兜底，见 §发送侧 |
+| 在微信里替人发文本消息 | ✅ | Route K 无 UI 直发（`CoSendTextMessage`）+ `newsendmsg` CGI + Qt 槽兜底，见 §发送侧 |
+| 协议层好友 / 群管理 / 互动 | ✅ | `wxr sendapi`（免密钥）：`/api/friends`、加删友、建群/拉踢/公告、拍一拍、撤回 |
+| 朋友圈读写与互动（SNS） | ✅ | `wxr sendapi`（免密钥）：发动态/点赞/评论/删评/拉流；`wxr html` 本地导出 |
+| 视频号 / 公众号 / Raw-PB 透传 | ✅ | `wxr sendapi`：`/api/finder/call`、`/api/biz/appmsg`、`/api/rawcgi` |
 | 解图片 / 语音 / 视频附件 | 🟡 | 4.2.2 `.dat` V2 算法与解码入口已逆向，待工具化（见 [`PRIVATE_INTERFACES.md`](docs/PRIVATE_INTERFACES.md)） |
-| 发朋友圈 / 好友与群管理 | ❌ | 目前仅支持从本地 `sns.db` 导出只读朋友圈页 |
+| 红包 / 转账（`mmpay-bin`） | ❌ | 仅静态记录路由边界，不实现支付绕过 |
 
 功能细节与逐条用法：[`docs/FEATURES.md`](docs/FEATURES.md)、[`docs/USAGE.md`](docs/USAGE.md)。
+完整 HTTP / SSE 接口文档（端点 / 参数 / curl 示例）：[`docs/API.md`](docs/API.md)。
 开发进度与后续路线图：[`docs/ROADMAP.md`](docs/ROADMAP.md)。
 4.2.2 闭源底层接口与 `.dat` V2 逆向报告：[`docs/PRIVATE_INTERFACES.md`](docs/PRIVATE_INTERFACES.md)。
 
@@ -41,7 +46,8 @@
 git clone https://github.com/wang2032/wechat-macos-reverse.git
 cd wechat-macos-reverse
 
-make tools                 # 编译 wxq / wxdec / wxsql / wxhook.dylib 到 build/
+make tools                 # 编译 wxq / wxdec / wxsql / wxhook.dylib / wxagent.dylib 到 build/
+make probe                 # 静态自校验 4.2.x Qt 链、Route K 与 Raw-PB CGI 引擎
 ./wxr --help               # 免安装启动器（等价 PYTHONPATH=src python3 -m wxr.cli）
 
 # 可选：装成全局命令
@@ -96,7 +102,7 @@ wxr export                                  # 全量导出 + 汇总库 export/we
 wxr html                                    # 静态页面 export/index.html
 wxr persona --viz                           # 语言画像 + 可视化页
 wxr web                                     # 本地界面 http://127.0.0.1:8777
-wxr sendapi                                 # 收发服务 http://127.0.0.1:8779（发消息不需要密钥）
+wxr sendapi                                 # 收发与协议服务 http://127.0.0.1:8779（发消息/好友/群/朋友圈免 DB 密钥；读库与 SSE 需密钥）
 ```
 
 ---
@@ -130,7 +136,7 @@ tools/              C/ObjC++ 工具：wxq（只读查询）、wxdec（解密）�
 plugins/dsh/        DeepSeek Harness 插件：侧栏「微信记录」整页 + 本地 8778 服务
 integrations/openclaw/  OpenClaw 工具：wx_chat、wx_digest
 tests/              冒烟测试（不需要微信、不需要密钥）
-docs/               ROADMAP / PRIVATE_INTERFACES / ARCHITECTURE / FEATURES / USAGE / BUILD / REVERSE_ENGINEERING / SEND_* / RECOVERY
+docs/               API / ROADMAP / PRIVATE_INTERFACES / ARCHITECTURE / FEATURES / USAGE / BUILD / REVERSE_ENGINEERING / SEND_* / RECOVERY
 ```
 
 分层与扩展方式见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)：
@@ -139,25 +145,25 @@ docs/               ROADMAP / PRIVATE_INTERFACES / ARCHITECTURE / FEATURES / USA
 
 ---
 
-## 发送侧：无 UI 内核直发为主，Qt 元数据槽兜底（🟡）
+## 发送侧与底层 CGI 引擎（Route K + `SendCgiCore`）
 
-微信 4.2 的前端是静态链接的 Qt（`mmui::ChatInputView` / 新版 `mmui::RedesignChatInputView`），但底层业务实际通过 `AccountContext → ServiceHub → SendMsgService` 跑在 C++20 协程上。因此目前实现了两条进程内发送路径（[`tools/wxagent.mm`](tools/wxagent.mm) → `build/wxagent.dylib`）：
+微信 4.2 的前端是静态链接的 Qt（`mmui::ChatInputView` / 新版 `mmui::RedesignChatInputView`），但底层业务实际跑在 C++20 协程服务（`AccountContext → ServiceHub → SendMsgService`）与非协程 Protobuf CGI 分发引擎（`CgiClient::SendCgiCore`）上。[`tools/wxagent.mm`](tools/wxagent.mm) → `build/wxagent.dylib` 实现了双引擎接入：
 
-1. **主路径（`via="core"`，默认，Route K）**：静态/运行期解析 `LC_FUNCTION_STARTS` 与调用链，通过 `ServiceHub_FindExisting` 校验登录后，在主线程直接调用 `CoSendTextMessage`——**不依赖打开会话窗口、不碰 Qt 输入框、不抢焦点**。
-2. **兜底路径（`via="slot"` / `via="key"`）**：沿用 Qt 槽调用（`setPlainText` + `qt_static_metacall(Send)`）或 AppKit 合成键；其中 `slot` 路径要求目标会话处于打开状态。
-3. **传输与接口**：agent 在容器 `tmp`（或系统 `TMPDIR`）开 AF_UNIX（`wxagent.sock`），一行一个 JSON；Python 侧由 [`src/wxr/agent.py`](src/wxr/agent.py) 封装，对外暴露为 `wxr send`、`wxr agent resolve` 与 `POST /api/send` / `GET /api/resolve`。
+1. **主路径（`via="core"`，默认，Route K → CGI 兜底）**：通过 `ServiceHub_FindExisting` + `GetService_create` 校验登录后，在主线程直调 `CoSendTextMessage`（不依赖打开会话窗口、不碰 UI）；失败时自动回落 `newsendmsg` CGI（也支持显式 `via="cgi"`）。
+2. **UI 兜底路径（`via="slot"` / `via="key"`）**：保留 Qt 元数据槽（`setPlainText` + `qt_static_metacall(Send)`）与 AppKit 合成键路径。
+3. **非协程 Raw-PB CGI 引擎（`SendCgiCore` + `RawPbCgiTask`）**：自建 `CgiTaskBase` 虚表桥接微信底层网络层，**无需本地 SQLite 密钥**即可直接暴露协议级接口：`/api/friends`（拉好友/群）、`/api/contacts/*`（搜友/加友/删友）、`/api/chatrooms/*`（建群/拉踢/改名/公告）、`/api/sns/*`（发朋友圈/赞/评/删/拉流）、`/api/pat`、`/api/revoke`、`/api/finder/call`、`/api/biz/appmsg` 及通用 `/api/rawcgi`。
 
 ```bash
-make agent && make probe          # 静态自校验（同时核对 Qt 链与 Route K，不需要注入）
+make agent && make probe          # 静态自校验（Qt 链 + Route K + CgiEngine，不需要注入）
 make agent-install                # 复制 + 重签 ~/Applications/WeChat-wxr.app
 make agent-run                    # 先 ⌘Q 退出微信，再带 dylib 启动副本
-wxr agent resolve                 # 查看 core_live=true 与各函数定位地址
+wxr agent resolve                 # 实机验证 core_live=true / cgi_ok=true
 wxr send --chat 文件传输助手 --text "wxr selftest"
 ```
 
-细节：[`docs/PRIVATE_INTERFACES.md`](docs/PRIVATE_INTERFACES.md)（4.2.2 内核服务链与 `.dat` V2 解密）、[`docs/SEND_ANALYSIS.md`](docs/SEND_ANALYSIS.md)（静态分析）、[`docs/SEND_DESIGN.md`](docs/SEND_DESIGN.md)（协议与部署）。
+细节：[`docs/API.md`](docs/API.md)（全量 HTTP/SSE 接口与示例）、[`docs/PRIVATE_INTERFACES.md`](docs/PRIVATE_INTERFACES.md)（4.2.2 内核与 CGI 逆向报告）、[`docs/SEND_ANALYSIS.md`](docs/SEND_ANALYSIS.md)、[`docs/SEND_DESIGN.md`](docs/SEND_DESIGN.md)。
 
-边界：重签副本会换掉签名，微信钥匙串条目可能失效（需重新扫码）；Route K 仍待注入运行态 4.2.2 完成实机回执闭环；读路径**不**走 agent，仍然是 SQLCipher 直读。
+边界：重签副本会换掉签名，微信钥匙串条目可能失效（需重新扫码）；读历史库与 SSE 收消息流仍走 SQLCipher 只读直读（需要 `wxr init` 配好主密钥）。
 
 ---
 
@@ -188,6 +194,6 @@ wxr send --chat 文件传输助手 --text "wxr selftest"
 
 - [`ydotdog/wechat-export-macos`](https://github.com/ydotdog/wechat-export-macos)：4.0.x 的 `x'<key><salt>'` 扫描与 SQLCipher 参数，本项目的起点（4.2 上已失效）。
 - SQLCipher 4 的页格式与 HMAC 计算。
-- 微信 4.2 的 UI 栈是 Qt 而非 AppKit —— 发送侧只能走「进程内调 Qt 元数据槽」，事件投递不可靠。
+- 微信 4.2 的 UI 栈是静态链接的 Qt（`mmui::*`），底层业务与网络走 C++20 协程服务与 `CgiClient::SendCgiCore` —— 发送与协议操作优先走进程内无 UI 内核直调，不再依赖模拟按键或事件投递。
 
 MIT License，见 [`LICENSE`](LICENSE)。

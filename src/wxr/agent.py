@@ -143,6 +143,143 @@ def send(chat: str, text: str, dry: bool = False, action: int = 0,
                 action=action, switch_chat=switch_chat, via=via, wxid=wxid)
 
 
+# ── Batch 1: Raw-PB CGI / 拍一拍 / 消息撤回 ──
+def rawcgi(uri: str, cmdid: int = 0, req_b64: str = "", with_basereq: bool = True,
+           scene: int = 0, timeout: float = 30.0) -> dict:
+    return call("rawcgi", timeout, uri=uri, cmdid=cmdid, req_b64=req_b64,
+                with_basereq=with_basereq, scene=scene)
+
+
+def pat(chat: str, patted: str, from_wxid: str = "", client_msg_id: str = "",
+        scene: int | None = None, timeout: float = 30.0) -> dict:
+    kw: dict = {"chat": chat, "patted": patted}
+    if from_wxid:
+        kw["from"] = from_wxid
+    if client_msg_id:
+        kw["client_msg_id"] = client_msg_id
+    if scene is not None:
+        kw["scene"] = scene
+    return call("pat", timeout, **kw)
+
+
+def revoke(chat: str, svr_msg_id: int, local_id: int = 0, create_time: int = 0,
+           from_wxid: str = "", client_msg_id: str = "", batch: bool = True,
+           scene: int | None = None, timeout: float = 30.0) -> dict:
+    kw: dict = {"chat": chat, "svr_msg_id": int(svr_msg_id),
+                "local_id": int(local_id), "create_time": int(create_time),
+                "batch": 1 if batch else 0}
+    if from_wxid:
+        kw["from"] = from_wxid
+    if client_msg_id:
+        kw["client_msg_id"] = client_msg_id
+    if scene is not None:
+        kw["scene"] = scene
+    return call("revoke", timeout, **kw)
+
+
+# ── Batch 2: 好友 / 联系人 / Oplog / 群管理 ──
+def search_contact(query: str, op_code: int = 0, from_scene: int = 1,
+                   timeout: float = 30.0) -> dict:
+    return call("search_contact", timeout, query=query, op_code=op_code, from_scene=from_scene)
+
+
+def get_contact(wxids: list[str] | str, ticket: str = "", chatroom: str = "",
+                scene: int = 0, timeout: float = 30.0) -> dict:
+    return call("get_contact", timeout, wxids=wxids, ticket=ticket,
+                chatroom=chatroom, scene=scene)
+
+
+def verify_user(wxid: str, action: str = "request", ticket: str = "",
+                antispam_ticket: str = "", content: str = "",
+                scene: int | None = None, opcode: int | None = None,
+                chatroom: str = "", timeout: float = 30.0) -> dict:
+    kw: dict = {"wxid": wxid, "action": action, "ticket": ticket,
+                "antispam_ticket": antispam_ticket, "content": content,
+                "chatroom": chatroom}
+    if scene is not None:
+        kw["scene"] = scene
+    if opcode is not None:
+        kw["opcode"] = opcode
+    return call("verifyuser", timeout, **kw)
+
+
+def del_contact(wxid: str, timeout: float = 30.0) -> dict:
+    return call("del_contact", timeout, wxid=wxid)
+
+
+def oplog(action: str = "", cmd_id: int = 0, cmd_buf_b64: str = "",
+          timeout: float = 30.0, **extra) -> dict:
+    return call("oplog", timeout, action=action, cmd_id=cmd_id,
+                cmd_buf_b64=cmd_buf_b64, **extra)
+
+
+def chatroom(action: str, chatroom: str = "", members: list[str] | str = (),
+             timeout: float = 30.0, **extra) -> dict:
+    return call("chatroom", timeout, action=action, chatroom=chatroom,
+                members=list(members) if isinstance(members, (list, tuple)) else members,
+                **extra)
+
+
+# ── Batch 3: 朋友圈 / 视频号 / 公众号 ──
+def sns_post(text: str = "", xml: str = "", url: str = "", title: str = "",
+             privacy: int = 0, with_users: list[str] | str = (),
+             client_id: str = "", timeout: float = 30.0) -> dict:
+    return call("sns_post", timeout, text=text, xml=xml, url=url, title=title,
+                privacy=privacy,
+                with_users=list(with_users) if isinstance(with_users, (list, tuple)) else with_users,
+                client_id=client_id)
+
+
+def sns_comment(sns_id: int, action: str = "like", content: str = "",
+                parent_id: int = 0, to_username: str = "",
+                reply_comment_id: int = 0, source: int = 0,
+                timeout: float = 30.0) -> dict:
+    return call("sns_comment", timeout, id=int(sns_id), action=action,
+                content=content, parent_id=int(parent_id),
+                to=to_username, reply_comment_id=int(reply_comment_id),
+                source=source)
+
+
+def sns_op(sns_id: int, action: str = "", op_type: int = 0,
+           comment_id: int = 0, ext_b64: str = "",
+           timeout: float = 30.0) -> dict:
+    return call("sns_op", timeout, id=int(sns_id), action=action,
+                op_type=op_type, comment_id=int(comment_id), ext_b64=ext_b64)
+
+
+def sns_timeline(max_id: int = 0, min_filter_id: int = 0,
+                 first_page_md5: str = "", last_request_time: int = 0,
+                 timeout: float = 30.0) -> dict:
+    return call("sns_feed", timeout, action="timeline", max_id=int(max_id),
+                min_filter_id=int(min_filter_id),
+                first_page_md5=first_page_md5,
+                last_request_time=int(last_request_time))
+
+
+def sns_userpage(username: str = "", max_id: int = 0,
+                 first_page_md5: str = "", source: int = 0,
+                 timeout: float = 30.0) -> dict:
+    return call("sns_feed", timeout, action="userpage", username=username,
+                max_id=int(max_id), first_page_md5=first_page_md5, source=source)
+
+
+def sns_detail(sns_id: int, group_detail: int = 0,
+               timeout: float = 30.0) -> dict:
+    return call("sns_feed", timeout, action="detail", id=int(sns_id),
+                group_detail=group_detail)
+
+
+def finder_biz(action: str, timeout: float = 30.0, **extra) -> dict:
+    return call("finder_biz", timeout, action=action, **extra)
+
+
+def friends(seq_wx: int = 0, seq_cr: int = 0, max_pages: int = 25,
+            timeout: float = 40.0) -> dict:
+    """不读本地 SQLite，直接通过底层 InitContact CGI 拉取全量好友/群 wxid。"""
+    return call("friends", timeout, seq_wx=int(seq_wx), seq_cr=int(seq_cr),
+                max_pages=int(max_pages))
+
+
 def wait_ready(timeout: float = 30.0) -> bool:
     """等 agent 起来；微信启动时 dylib 会晚一点就绪。"""
     end = time.time() + timeout
