@@ -25,11 +25,13 @@
 | 回复风格 skill（喂给模型） | ✅ | `wxr skill` |
 | DSH 插件：左侧栏一页浏览 | ✅ | [`plugins/dsh`](plugins/dsh) |
 | OpenClaw 工具 `wx_chat` / `wx_digest` | ✅ | [`integrations/openclaw`](integrations/openclaw) |
-| 在微信里替人发消息 | 🟡 | 进程内 agent，见 §发送侧 |
-| 解图片 / 语音 / 视频附件 | ❌ | 加密格式未破 |
+| 在微信里替人发文本消息 | 🟡 | 无 UI 内核直发（Route K）为主 + Qt 槽兜底，见 §发送侧 |
+| 解图片 / 语音 / 视频附件 | 🟡 | 4.2.2 `.dat` V2 算法与解码入口已逆向，待工具化（见 [`PRIVATE_INTERFACES.md`](docs/PRIVATE_INTERFACES.md)） |
+| 发朋友圈 / 好友与群管理 | ❌ | 目前仅支持从本地 `sns.db` 导出只读朋友圈页 |
 
 功能细节与逐条用法：[`docs/FEATURES.md`](docs/FEATURES.md)、[`docs/USAGE.md`](docs/USAGE.md)。
-本地收发服务的完整接口（端点 / 字段 / SSE 事件 / 错误码 / curl 示例）：[`docs/API.md`](docs/API.md)。
+开发进度与后续路线图：[`docs/ROADMAP.md`](docs/ROADMAP.md)。
+4.2.2 闭源底层接口与 `.dat` V2 逆向报告：[`docs/PRIVATE_INTERFACES.md`](docs/PRIVATE_INTERFACES.md)。
 
 ---
 
@@ -124,11 +126,11 @@ db_storage/*.db (SQLCipher)
 
 ```
 src/wxr/            Python 包（config / wx / core / llm / 各能力模块 / web / pipeline）
-tools/              C 工具：wxq（只读查询）、wxdec（解密）、wxhook（抓钥）、取证辅助
+tools/              C/ObjC++ 工具：wxq（只读查询）、wxdec（解密）、wxhook（抓钥）、wxagent（发送 agent）
 plugins/dsh/        DeepSeek Harness 插件：侧栏「微信记录」整页 + 本地 8778 服务
 integrations/openclaw/  OpenClaw 工具：wx_chat、wx_digest
 tests/              冒烟测试（不需要微信、不需要密钥）
-docs/               ARCHITECTURE / FEATURES / USAGE / API / BUILD / REVERSE_ENGINEERING / SEND_* / RECOVERY
+docs/               ROADMAP / PRIVATE_INTERFACES / ARCHITECTURE / FEATURES / USAGE / BUILD / REVERSE_ENGINEERING / SEND_* / RECOVERY
 ```
 
 分层与扩展方式见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)：
@@ -137,36 +139,25 @@ docs/               ARCHITECTURE / FEATURES / USAGE / API / BUILD / REVERSE_ENGI
 
 ---
 
-## 发送侧：进程内调用 Qt 槽（🟡）
+## 发送侧：无 UI 内核直发为主，Qt 元数据槽兜底（🟡）
 
-微信 4.2 的会话界面是**静态链接的 Qt**（`QNSWindow`/`QNSView` + 1035 个 `mmui::` 类），
-发送的唯一可靠入口是 `mmui::ChatInputView::Send(SendActionType)` 这个 moc 槽。
+微信 4.2 的前端是静态链接的 Qt（`mmui::ChatInputView` / 新版 `mmui::RedesignChatInputView`），但底层业务实际通过 `AccountContext → ServiceHub → SendMsgService` 跑在 C++20 协程上。因此目前实现了两条进程内发送路径（[`tools/wxagent.mm`](tools/wxagent.mm) → `build/wxagent.dylib`）：
 
-历史结论「投递 NSEvent 返回成功但消息没进库」是归因错误：真正的原因是副本窗口不是 key window、
-QML 焦点不在输入框、`activateIgnoringOtherApps` 在 macOS 14 已失效 —— 不是 Qt 不处理合成事件。
-不过既然能直接调槽，就不需要再赌事件投递。
-
-做法（`tools/wxagent.mm` → `build/wxagent.dylib`）：
-
-1. 静态定位：解 `LC_DYLD_CHAINED_FIXUPS` → 扫 `__const` 找 `QMetaObject` → 按 `metaObject()` 的
-   `ADRP` 反查 vtable → 得到 `Send` 的 method id（运行态再按名字校验一次，不硬编码）。
-2. 运行态：扫堆找实例（`d_ptr->q_ptr == self` 证伪）→ 从 `children` 里找输入框
-   （`QTextEdit`/`QLineEdit`/`mmui::ChatInputField`）→ `setPlainText` → `qt_metacall(InvokeMetaMethod, id, a)`。
-3. 传输：agent 在容器 tmp 开 AF_UNIX（`wxagent.sock`），一行一个 JSON；Python 侧
-   `src/wxr/agent.py`，对外是 `wxr send` 和 `POST /api/send`。
+1. **主路径（`via="core"`，默认，Route K）**：静态/运行期解析 `LC_FUNCTION_STARTS` 与调用链，通过 `ServiceHub_FindExisting` 校验登录后，在主线程直接调用 `CoSendTextMessage`——**不依赖打开会话窗口、不碰 Qt 输入框、不抢焦点**。
+2. **兜底路径（`via="slot"` / `via="key"`）**：沿用 Qt 槽调用（`setPlainText` + `qt_static_metacall(Send)`）或 AppKit 合成键；其中 `slot` 路径要求目标会话处于打开状态。
+3. **传输与接口**：agent 在容器 `tmp`（或系统 `TMPDIR`）开 AF_UNIX（`wxagent.sock`），一行一个 JSON；Python 侧由 [`src/wxr/agent.py`](src/wxr/agent.py) 封装，对外暴露为 `wxr send`、`wxr agent resolve` 与 `POST /api/send` / `GET /api/resolve`。
 
 ```bash
-make agent && make probe          # 静态自校验，不需要注入
+make agent && make probe          # 静态自校验（同时核对 Qt 链与 Route K，不需要注入）
 make agent-install                # 复制 + 重签 ~/Applications/WeChat-wxr.app
 make agent-run                    # 先 ⌘Q 退出微信，再带 dylib 启动副本
-wxr agent status                  # object_ready=true
+wxr agent resolve                 # 查看 core_live=true 与各函数定位地址
 wxr send --chat 文件传输助手 --text "wxr selftest"
 ```
 
-细节：[`docs/SEND_ANALYSIS.md`](docs/SEND_ANALYSIS.md)（静态分析）、[`docs/SEND_DESIGN.md`](docs/SEND_DESIGN.md)（协议与部署）。
+细节：[`docs/PRIVATE_INTERFACES.md`](docs/PRIVATE_INTERFACES.md)（4.2.2 内核服务链与 `.dat` V2 解密）、[`docs/SEND_ANALYSIS.md`](docs/SEND_ANALYSIS.md)（静态分析）、[`docs/SEND_DESIGN.md`](docs/SEND_DESIGN.md)（协议与部署）。
 
-边界：重签副本会换掉签名，微信钥匙串条目可能失效（需重新扫码）；`SendActionType` 的枚举值
-仍需运行态标定（先按 0 试）；读路径**不**走 agent，仍然是 SQLCipher 直读。
+边界：重签副本会换掉签名，微信钥匙串条目可能失效（需重新扫码）；Route K 仍待注入运行态 4.2.2 完成实机回执闭环；读路径**不**走 agent，仍然是 SQLCipher 直读。
 
 ---
 

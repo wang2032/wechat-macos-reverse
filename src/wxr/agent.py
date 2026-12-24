@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import socket
+import tempfile
 import time
 import uuid
 
@@ -25,9 +26,35 @@ class AgentError(RuntimeError):
         self.code = code
 
 
+def _can_connect(p: pathlib.Path) -> bool:
+    if not p.exists():
+        return False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.3)
+    try:
+        s.connect(str(p))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
 def sock_path() -> pathlib.Path:
     env = os.environ.get("WXR_AGENT_SOCK")
-    return pathlib.Path(env) if env else CONTAINER_TMP / "wxagent.sock"
+    if env:
+        return pathlib.Path(env)
+    cands = [
+        CONTAINER_TMP / "wxagent.sock",
+        pathlib.Path(tempfile.gettempdir()) / "wxagent.sock",
+    ]
+    for p in cands:
+        if _can_connect(p):
+            return p
+    existing = [p for p in cands if p.exists()]
+    if existing:
+        return max(existing, key=lambda p: p.stat().st_mtime)
+    return cands[0]
 
 
 def call(op: str, timeout: float = 20.0, **params) -> dict:

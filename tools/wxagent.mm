@@ -1012,6 +1012,9 @@ struct CoreSendInfo {
     uint64_t get_account_ctx;
     uint64_t get_service_hub;
     uint64_t get_send_msg_svc;
+    uint64_t send_msg_tag_vt;
+    uint64_t get_service_create;
+    uint64_t find_existing_svc;
     bool ok;
     char err[128];
 };
@@ -1210,7 +1213,37 @@ static CoreSendInfo resolve_core_chain(void) {
             info.get_account_ctx = bls[nb - 3];
             info.get_service_hub = bls[nb - 2];
             info.get_send_msg_svc = bls[nb - 1];
-            info.ok = true;
+            // 从 GetSendMsgService 里解出 tag vtable、GetService_create 与 ServiceHub_FindExisting（绕过 zcoro TLS 守卫）
+            if (info.get_send_msg_svc >= tx->va) {
+                size_t gidx = (size_t)((info.get_send_msg_svc - tx->va) / 4);
+                bool seen_b = false;
+                for (size_t q = 0; q < 70 && gidx + q < n_ins; q++) {
+                    if (!info.send_msg_tag_vt && q < 20) {
+                        uint64_t ad = fast_adrp_add(insns, gidx + q, n_ins, tx->va);
+                        if (ad && in_rodata(ad)) info.send_msg_tag_vt = ad;
+                    }
+                    uint32_t gi = insns[gidx + q];
+                    if ((gi & 0xFC000000) == 0x14000000 && q > 4) seen_b = true;
+                    if (seen_b && !info.get_service_create) {
+                        uint64_t gc = fast_bl_target(insns, gidx + q, tx->va);
+                        if (gc && in_text(gc)) {
+                            info.get_service_create = gc;
+                            break;
+                        }
+                    }
+                }
+                if (info.get_service_create >= tx->va) {
+                    size_t cidx = (size_t)((info.get_service_create - tx->va) / 4);
+                    for (size_t q = 0; q < 60 && cidx + q < n_ins; q++) {
+                        uint64_t fe = fast_bl_target(insns, cidx + q, tx->va);
+                        if (fe && in_text(fe)) {
+                            info.find_existing_svc = fe;
+                            break;
+                        }
+                    }
+                }
+            }
+            info.ok = (info.send_msg_tag_vt && info.get_service_create && info.find_existing_svc);
         }
     }
     if (!info.ok && n_co > 0) {
@@ -1233,12 +1266,14 @@ struct CoQuoteReq {
 };
 static_assert(sizeof(CoQuoteReq) == 32, "CoQuoteReq size must match 0x20");
 
-using GetAccountCtxFn = std::shared_ptr<void>(*)(void);
-using GetServiceHubFn = std::shared_ptr<void>(*)(void *);
-using GetSendMsgSvcFn = std::shared_ptr<void>(*)(void *);
-using CoSendTextMsgFn = int64_t (*)(void *, const std::string *, const std::string *,
-                                    const std::string *, const CoQuoteReq *,
-                                    const std::string *);
+using GetAccountCtxFn   = std::shared_ptr<void>(*)(void);
+using GetServiceHubFn   = std::shared_ptr<void>(*)(void *);
+using TagKeyFn          = const char *(*)(void *);
+using FindExistingSvcFn = void *(*)(void *, const std::string *);
+using GetServiceCreateFn = std::shared_ptr<void>(*)(void *, void *);
+using CoSendTextMsgFn   = int64_t (*)(void *, const std::string *, const std::string *,
+                                      const std::string *, const CoQuoteReq *,
+                                      const std::string *);
 static uint64_t g_core_seq = 0;
 
 struct CoreHandlesDiag {
@@ -1254,7 +1289,8 @@ static CoreHandlesDiag core_probe_or_send(const CoreSendInfo &ci, const char *wx
                                           const char *text, bool do_send) {
     CoreHandlesDiag out = {};
     if (!ci.ok || !ci.get_account_ctx || !ci.get_service_hub ||
-        !ci.get_send_msg_svc || (do_send && !ci.co_send_text)) {
+        !ci.send_msg_tag_vt || !ci.get_service_create || !ci.find_existing_svc ||
+        (do_send && !ci.co_send_text)) {
         snprintf(out.err, sizeof out.err, "%s", ci.err[0] ? ci.err : "core chain unresolved");
         return out;
     }
@@ -1262,14 +1298,27 @@ static CoreHandlesDiag core_probe_or_send(const CoreSendInfo &ci, const char *wx
     bool ran = on_main(^{
         auto get_ctx = (GetAccountCtxFn)(uintptr_t)ci.get_account_ctx;
         auto get_hub = (GetServiceHubFn)(uintptr_t)ci.get_service_hub;
-        auto get_svc = (GetSendMsgSvcFn)(uintptr_t)ci.get_send_msg_svc;
+        auto find_svc = (FindExistingSvcFn)(uintptr_t)ci.find_existing_svc;
+        auto get_svc_sync = (GetServiceCreateFn)(uintptr_t)ci.get_service_create;
+
         std::shared_ptr<void> acc = get_ctx();
         r.account_ctx = (uint64_t)(uintptr_t)acc.get();
         if (!acc) { snprintf(r.err, sizeof r.err, "AccountContext is null (not logged in?)"); return; }
         std::shared_ptr<void> hub = get_hub(acc.get());
         r.service_hub = (uint64_t)(uintptr_t)hub.get();
-        if (!hub) { snprintf(r.err, sizeof r.err, "ServiceHub is null"); return; }
-        std::shared_ptr<void> svc = get_svc(hub.get());
+        if (!hub) { snprintf(r.err, sizeof r.err, "ServiceHub is null (not logged in?)"); return; }
+
+        void *tag_obj = (void *)(uintptr_t)ci.send_msg_tag_vt;
+        uint64_t key_fn_va = *(uint64_t *)(uintptr_t)(ci.send_msg_tag_vt + 16);
+        const char *svc_key = ((TagKeyFn)(uintptr_t)key_fn_va)(&tag_obj);
+        if (!svc_key || !svc_key[0]) { snprintf(r.err, sizeof r.err, "empty SendMsgService key"); return; }
+        std::string key_str(svc_key);
+        void *existing = find_svc(hub.get(), &key_str);
+        if (!existing) {
+            snprintf(r.err, sizeof r.err, "SendMsgService not initialized (please scan QR / login WeChat)");
+            return;
+        }
+        std::shared_ptr<void> svc = get_svc_sync(hub.get(), &tag_obj);
         r.send_msg_svc = (uint64_t)(uintptr_t)svc.get();
         if (!svc) { snprintf(r.err, sizeof r.err, "SendMsgService is null"); return; }
         if (!do_send) { r.ok = true; return; }
