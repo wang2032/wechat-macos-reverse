@@ -40,7 +40,27 @@
 
 ---
 
-## 安装
+## 安装与微信版本要求
+
+### 1. 微信版本与安装包说明
+
+| 项目 | 要求 / 说明 |
+|---|---|
+| **支持系统与架构** | **macOS Apple Silicon（`arm64` / `arm64e`）**；不支持 Intel (`x86_64`)、Windows 或 Linux |
+| **微信客户端版本** | **WeChat for macOS `4.2.x`**（开发与实测基线：**`4.2.2` / build `270857`**；兼容 `4.2.0` 起步结构） |
+| **不兼容版本** | `4.0.x` 及更早版本（无 `wechat.dylib` 协程/CGI 引擎，密钥与 DB 结构亦不同） |
+| **关于微信安装包** | 官方 `.app` 约 `1.4 GB` 且属于闭源商业软件，受 GitHub 100 MB 单文件限制与版权边界约束，**本仓库不分发微信安装包/二进制文件** |
+
+- **自检本机微信版本**：
+  ```bash
+  defaults read /Applications/WeChat.app/Contents/Info.plist CFBundleShortVersionString
+  defaults read /Applications/WeChat.app/Contents/Info.plist CFBundleVersion
+  ```
+- **建议做法**：
+  1. 若当前 `/Applications/WeChat.app` 为 `4.2.2`，建议先自行备份一份官方安装包（`.dmg`）或打包留存 `/Applications/WeChat.app`，并在微信设置中**关闭自动更新**，避免客户端悄悄升级破坏特征。
+  2. 若微信已升级到新 `4.2.x` 小版本，可先执行 `./build/wxprobe /Applications/WeChat.app/Contents/Resources/wechat.dylib` 静态校验，再重新 `make agent-install` 同步副本。
+
+### 2. 编译与安装项目
 
 ```bash
 git clone https://github.com/wang2032/wechat-macos-reverse.git
@@ -61,7 +81,48 @@ python3 -m pip install -e .
 
 ---
 
-## 三步上手
+## 启动方式与端口一览
+
+### 方式一：免密钥模式（只需发消息 / 实时收消息 / 协议接口）
+
+不需要抓数据库主密钥，4 步直接起服务：
+
+```bash
+# 1. 编译并静态校验 agent（仅需一次，或微信升级后重跑）
+make agent && make probe
+
+# 2. 复制并重签副本到 ~/Applications/WeChat-wxr.app（不改官方原版）
+make agent-install
+
+# 3. 先 ⌘Q 完全退出官方微信，再带 wxagent.dylib 启动副本并扫码登录
+make agent-run
+
+# 4. 启动本地 HTTP / SSE / Webhook 服务（默认 127.0.0.1:8779）
+./wxr sendapi --host 127.0.0.1 --port 8779
+# 如需把实时消息推到你自己的 Webhook 服务（可选）：
+# ./wxr sendapi --host 127.0.0.1 --port 8779 --webhook "http://127.0.0.1:9000/wechat-hook" --webhook-secret "123456"
+```
+
+验证是否就绪：`curl -s http://127.0.0.1:8779/api/resolve`（`core_ok` / `cgi_ok` / `newsync_hook_ok` 均为 `true`），实时看消息可直接连 SSE：`curl -N "http://127.0.0.1:8779/api/events?mode=sync"`。
+
+### 方式二：全量模式（额外支持历史聊天读取 / 搜索 / 导出 / Web / 日报）
+
+按下方「三步上手」抓到账号 32 字节主密钥并执行 `./wxr init` 后，即可同时使用历史数据库能力与其余服务。
+
+### 服务与端口一览
+
+| 端口 / 端点 | 启动命令 | 用途说明 | 修改方式 |
+|---|---|---|---|
+| **`127.0.0.1:8779`** | `./wxr sendapi`（或 `make serve-send`） | **主收发与协议服务**：控制台 UI、发消息、好友/群/朋友圈/RawCGI、实时 SSE (`/api/events`) 与 Webhook 调度 | `--port` 或 `PORT=9000 make serve-send` |
+| **`127.0.0.1:8777`** | `./wxr web` | **聊天记录三栏 Web 界面**：历史会话浏览、全文搜索、AI 总结草稿（需 `wxr init` 密钥） | `--port` |
+| **`127.0.0.1:8778`** | DSH 插件加载后自动拉起 | **DeepSeek Harness 插件本地服务**：供左侧栏「微信记录」页面调用 | `WX_BROWSER_PORT` 环境变量 |
+| **`127.0.0.1:8765`** | `./wxr serve` | **离线导出浏览与搜索服务**：托管 `wxr html` 生成的 `export/` 静态页 | `./wxr serve <端口>` |
+| **自定义（如 `:9000`）** | 你自己的接收端服务 | **Webhook 接收端示例地址**：配合 `--webhook http://127.0.0.1:9000/wechat-hook` 使用，仓库不内置监听 `9000` | `--webhook` 参数 |
+| **Unix Domain Socket** | `make agent-run` 后自动创建 | `wxagent.sock`（位于微信容器 `tmp/wxagent.sock` 或 `$TMPDIR/wxagent.sock`），`wxagent.dylib` 进程内通信入口 | `WXR_AGENT_SOCK` 环境变量 |
+
+---
+
+## 三步上手（全量历史库模式）
 
 ### 1. 拿密钥
 
@@ -163,7 +224,7 @@ wxr send --chat 文件传输助手 --text "wxr selftest"
 
 细节：[`docs/API.md`](docs/API.md)（全量 HTTP/SSE 接口与示例）、[`docs/PRIVATE_INTERFACES.md`](docs/PRIVATE_INTERFACES.md)（4.2.2 内核与 CGI 逆向报告）、[`docs/SEND_ANALYSIS.md`](docs/SEND_ANALYSIS.md)、[`docs/SEND_DESIGN.md`](docs/SEND_DESIGN.md)。
 
-边界：重签副本会换掉签名，微信钥匙串条目可能失效（需重新扫码）；读历史库与 SSE 收消息流仍走 SQLCipher 只读直读（需要 `wxr init` 配好主密钥）。
+边界：重签副本会换掉签名，微信钥匙串条目可能失效（需重新扫码）；实时收消息（SSE `mode=sync` / Webhook）已走 `newsync` 免密钥拦截，仅读取历史库与 SSE `mode=db` 回退需要 `wxr init` 配好主密钥。
 
 ---
 
