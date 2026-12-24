@@ -141,7 +141,7 @@ def cmd_messages(a) -> int:
 
 
 def cmd_search(a) -> int:
-    from .web.server import _search
+    from .core import search as _search
     rows = _search(a.q, None, a.days, a.limit)
     for r in rows:
         t = _dt.datetime.fromtimestamp(r["ts"]).strftime("%m-%d %H:%M") if r.get("ts") else ""

@@ -5,7 +5,8 @@
 #   make probe     静态自校验：不连微信，验证 Send 槽定位
 #   make agent-install  复制并重签一份微信到 ~/Applications/WeChat-wxr.app
 #   make agent-run      带 dylib 启动那份副本
-#   make serve-send     收发服务 :8779（PORT=9000 可改）
+#   make serve-send     收发与协议服务 :8779（SEND_PORT= / PORT= 可改）
+#   make serve-web      历史助手 Web 服务 :8777（WEB_PORT= 可改）
 #   make test      跑冒烟测试（不需要微信在跑）
 #   make fmt       粗略格式化检查（可选）
 #   make clean     清掉 build/ work/ out/ export/
@@ -20,7 +21,7 @@ TOOL_LIBS := $(SQLC)/lib/libsqlcipher.a $(OPENSSL)/lib/libcrypto.a
 CFLAGS    := -O2 -I$(SQLC)/include -I$(OPENSSL)/include
 LDFLAGS   := -framework Security -framework CoreFoundation -lz
 
-.PHONY: all tools agent agent-install agent-run serve-send probe test clean dist fmt
+.PHONY: all tools agent agent-install agent-run serve-send serve-web probe test clean dist fmt
 
 all: tools agent
 
@@ -56,9 +57,13 @@ agent-install: $(BUILD)/wxagent.dylib
 agent-run: $(BUILD)/wxagent.dylib
 	./tools/agent-run.sh
 
-# 收发服务：控制台 + HTTP/SSE（发消息不需要账号密钥）
+# 收发与协议服务：控制台 + HTTP/SSE/Webhook（默认 8779，免 DB 密钥）
 serve-send:
-	PYTHONPATH=src $(PY) -m wxr.sendapi --port $(or $(PORT),8779)
+	PYTHONPATH=src $(PY) -m wxr.sendapi --port $(or $(SEND_PORT),$(PORT),8779)
+
+# 历史助手 Web 服务：三栏聊天记录 + 搜索 + AI 总结/草稿（默认 8777，需 wxr init）
+serve-web:
+	PYTHONPATH=src $(PY) -m wxr.web.server --port $(or $(WEB_PORT),8777)
 
 probe: $(BUILD)/wxprobe
 	./$(BUILD)/wxprobe "/Applications/WeChat.app/Contents/Resources/wechat.dylib"

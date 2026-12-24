@@ -50,11 +50,12 @@ from . import agent as A
 _CATCH = (Exception, SystemExit)
 
 HERE = pathlib.Path(__file__).resolve().parent
-UI = HERE / "sendapi_ui.html"
+UI = pathlib.Path(os.environ.get("WXR_SENDAPI_UI") or (HERE / "sendapi_ui.html"))
 
 # agent 是单连接的，串行化所有调用
 _LOCK = threading.Lock()
 TOKEN = ""
+CORS_ORIGIN = ""
 
 _MSG_KIND = {
     1: "文本", 3: "图片", 34: "语音", 43: "视频", 47: "表情",
@@ -616,9 +617,9 @@ def _resolve_wxid_safe(chat: str) -> str:
 
 
 def _search(q: str, chat: str = "", days: float = 30, limit: int = 50):
-    """复用 wxr web 的搜索（按会话分表 LIKE，带时间窗避免全库扫）。"""
-    from .web.server import _search as impl
-    return impl(q, _resolve(chat) if chat else None, float(days), int(limit))
+    """按会话分表 LIKE 搜索（直接走语义层 core.search，与 wxr web 完全解耦）。"""
+    from . import core
+    return core.search(q, _resolve(chat) if chat else None, float(days), int(limit))
 
 
 _chats_cache = {"ts": 0.0, "v": []}
@@ -667,6 +668,18 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, fmt, *a):                  # 安静点，只留错误
         if a and str(a[1]).startswith(("4", "5")):
             print(f"[sendapi] {self.address_string()} {fmt % a}", flush=True)
+
+    def end_headers(self):
+        if CORS_ORIGIN:
+            self.send_header("Access-Control-Allow-Origin", CORS_ORIGIN)
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-WXR-Token")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        super().end_headers()
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def _json(self, obj, code: int = 200):
         body = json.dumps(obj, ensure_ascii=False).encode()
@@ -1371,9 +1384,16 @@ class H(BaseHTTPRequestHandler):
         return self._json({"ok": False, "error": "无此接口"}, 404)
 
 
-def serve(host="127.0.0.1", port=8779, token="", webhook="", webhook_secret="", webhook_self_echo=False):
-    global TOKEN
+def serve(host="127.0.0.1", port=8779, token="", webhook="", webhook_secret="",
+          webhook_self_echo=False, cors="", ui_path=""):
+    global TOKEN, CORS_ORIGIN, UI
     TOKEN = token or os.environ.get("WXR_TOKEN", "")
+    cors_val = cors or os.environ.get("WXR_CORS_ORIGIN", "")
+    if not cors_val and os.environ.get("WXR_CORS", "") in ("1", "true", "yes"):
+        cors_val = "*"
+    CORS_ORIGIN = cors_val
+    if ui_path:
+        UI = pathlib.Path(ui_path)
     wh_raw = webhook or os.environ.get("WXR_WEBHOOK", "")
     wh_sec = webhook_secret or os.environ.get("WXR_WEBHOOK_SECRET", "")
     wh_echo = bool(webhook_self_echo or os.environ.get("WXR_WEBHOOK_SELF_ECHO", "") in ("1", "true", "yes"))
@@ -1384,9 +1404,11 @@ def serve(host="127.0.0.1", port=8779, token="", webhook="", webhook_secret="", 
         _WEBHOOK.configure(urls=urls, secret=wh_sec, self_echo=wh_echo)
     srv = ThreadingHTTPServer((host, port), H)
     srv.daemon_threads = True
-    print(f"wxr sendapi → http://{host}:{port}  (agent socket: {A.sock_path()})", flush=True)
+    print(f"wxr sendapi（收发协议）→ http://{host}:{port}  (agent socket: {A.sock_path()})", flush=True)
     if TOKEN:
         print("已启用 token（X-WXR-Token / ?token=）", flush=True)
+    if CORS_ORIGIN:
+        print(f"已启用 CORS → {CORS_ORIGIN}", flush=True)
     if _WEBHOOK.enabled():
         print(f"已启用 webhook → {', '.join(_WEBHOOK.snapshot()['urls'])}", flush=True)
         _SYNC_HUB.ensure_started()
@@ -1403,15 +1425,17 @@ def serve(host="127.0.0.1", port=8779, token="", webhook="", webhook_secret="", 
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="微信收发服务（本地 HTTP）")
-    p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=8779)
+    p = argparse.ArgumentParser(description="微信收发与协议服务（默认 127.0.0.1:8779）")
+    p.add_argument("--host", default=os.environ.get("WXR_SENDAPI_HOST") or "127.0.0.1")
+    p.add_argument("--port", type=int, default=int(os.environ.get("WXR_SENDAPI_PORT") or 8779))
     p.add_argument("--token", default="", help="留空=不校验（只绑本机时通常不需要）")
     p.add_argument("--webhook", default="", help="收到新消息时异步 POST JSON 到该 URL（逗号分隔可多个）")
     p.add_argument("--webhook-secret", default="", help="可选 HMAC-SHA256 签名密钥（X-WXR-Signature）")
     p.add_argument("--webhook-self-echo", action="store_true", help="也推送自己发出的消息")
+    p.add_argument("--cors", nargs="?", const="*", default="", help="启用 CORS（默认 *，方便独立前端跨端口联调）")
+    p.add_argument("--ui", default="", help="覆盖控制台 HTML 路径（也可用 WXR_SENDAPI_UI）")
     a = p.parse_args(argv)
-    serve(a.host, a.port, a.token, a.webhook, a.webhook_secret, a.webhook_self_echo)
+    serve(a.host, a.port, a.token, a.webhook, a.webhook_secret, a.webhook_self_echo, a.cors, a.ui)
 
 
 if __name__ == "__main__":

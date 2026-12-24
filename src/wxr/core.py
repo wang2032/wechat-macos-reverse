@@ -269,6 +269,45 @@ def latest_ts(username):
     return rows[-1]["ts"] if rows else 0
 
 
+def search(qtext, only_chat=None, days=30, limit=50):
+    """在会话分表里做 LIKE 搜索；给时间窗，避免全库扫。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    key = _key()
+    db = _msgdb()
+    chats = chat_list()
+    if only_chat:
+        chats = [c for c in chats if c["username"] == only_chat]
+    cut = int(time.time() - float(days) * 86400)
+    lit = "'%" + qtext.replace("'", "''") + "%'"
+    i2u = _id2user()
+    hits = []
+
+    def one(c):
+        try:
+            rows = wx.q(db, f"select local_id,create_time,real_sender_id,message_content,"
+                            f"WCDB_CT_message_content from {c['table']} "
+                            f"where create_time >= {cut} and message_content like {lit} "
+                            f"order by create_time desc limit 30", key)
+        except Exception:
+            return []
+        out = []
+        for lid, ts, sid, content, ctype in rows:
+            body = wx.text_of(content, ctype) if content not in (None, "") else ""
+            _, body = wx.split_sender(body)
+            body = clean(body)
+            if body:
+                out.append({"chat": c["username"], "chat_name": c["name"], "id": int(lid),
+                            "ts": int(ts or 0), "wxid": i2u.get(int(sid or 0), ""), "text": body[:200]})
+        return out
+
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        for got in ex.map(one, chats):
+            hits.extend(got)
+    hits.sort(key=lambda h: -h["ts"])
+    return hits[:int(limit)]
+
+
 
 CONTAINER_TMP = pathlib.Path.home() / "Library/Containers/com.tencent.xinWeChat/Data/tmp"
 

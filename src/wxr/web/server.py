@@ -13,13 +13,13 @@
   GET  /api/suggest?chat=   给最近对方消息生成回复建议
   POST /api/send            {chat, text, dry}
 """
-import argparse, json, pathlib, re, sys, traceback, urllib.parse
+import argparse, json, os, pathlib, re, sys, traceback, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .. import autoreply, core, llm
 
 HERE = pathlib.Path(__file__).resolve().parent
-UI = HERE / "ui.html"
+UI = pathlib.Path(os.environ.get("WXR_WEB_UI") or (HERE / "ui.html"))
 
 
 def _summary_local(chat, days=2):
@@ -68,43 +68,8 @@ def _summary_ai(chat, days=2):
 
 
 def _search(qtext, only_chat, days, limit):
-    """在会话分表里做 LIKE 搜索；给时间窗，避免全库扫。"""
-    import time
-    from .. import wx as _wx
-    key = core._key()
-    db = core._msgdb()
-    chats = core.chat_list()
-    if only_chat:
-        chats = [c for c in chats if c["username"] == only_chat]
-    cut = int(time.time() - days * 86400)
-    lit = "'%" + qtext.replace("'", "''") + "%'"
-    i2u = core._id2user()
-    hits = []
-    from concurrent.futures import ThreadPoolExecutor
-
-    def one(c):
-        try:
-            rows = _wx.q(db, f"select local_id,create_time,real_sender_id,message_content,"
-                             f"WCDB_CT_message_content from {c['table']} "
-                             f"where create_time >= {cut} and message_content like {lit} "
-                             f"order by create_time desc limit 30", key)
-        except Exception:
-            return []
-        out = []
-        for lid, ts, sid, content, ctype in rows:
-            body = _wx.text_of(content, ctype) if content not in (None, "") else ""
-            _, body = _wx.split_sender(body)
-            body = core.clean(body)
-            if body:
-                out.append({"chat": c["username"], "chat_name": c["name"], "id": int(lid),
-                            "ts": int(ts or 0), "wxid": i2u.get(int(sid or 0), ""), "text": body[:200]})
-        return out
-
-    with ThreadPoolExecutor(max_workers=10) as ex:
-        for got in ex.map(one, chats):
-            hits.extend(got)
-    hits.sort(key=lambda h: -h["ts"])
-    return hits[:limit]
+    """在会话分表里做 LIKE 搜索；复用核心语义层实现。"""
+    return core.search(qtext, only_chat, days, limit)
 
 
 def _search_unused(qtext, only_chat, days, limit):
@@ -275,13 +240,17 @@ class H(BaseHTTPRequestHandler):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, default=8777)
-    ap.add_argument("--host", default="127.0.0.1")
+    global UI
+    ap = argparse.ArgumentParser(description="微信智能助手 Web 服务（默认 127.0.0.1:8777）")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("WXR_WEB_PORT") or 8777))
+    ap.add_argument("--host", default=os.environ.get("WXR_WEB_HOST") or "127.0.0.1")
+    ap.add_argument("--ui", default="", help="覆盖前端 HTML 路径（也可用 WXR_WEB_UI）")
     a = ap.parse_args()
+    if a.ui:
+        UI = pathlib.Path(a.ui)
     autoreply.start()
     srv = ThreadingHTTPServer((a.host, a.port), H)
-    print(f"微信智能助手 → http://{a.host}:{a.port}", flush=True)
+    print(f"wxr web（历史助手）→ http://{a.host}:{a.port}  (UI: {UI})", flush=True)
     srv.serve_forever()
 
 

@@ -666,3 +666,48 @@ class SseCase(unittest.TestCase):
                 os.environ["WXR_AGENT_SOCK"] = old_sock
             for k, v in saved.items():
                 setattr(core, k, v)
+
+
+class ProjectDecouplingCase(unittest.TestCase):
+    def test_sendapi_and_cli_do_not_depend_on_web_server(self):
+        self.assertNotIn("web.server", (SRC / "wxr/sendapi.py").read_text())
+        self.assertNotIn("from .web.server", (SRC / "wxr/cli.py").read_text())
+        from wxr import core
+        self.assertTrue(callable(core.search))
+
+    def test_sendapi_and_web_run_independently_on_separate_ports(self):
+        import threading
+        import urllib.request as _u
+        from http.server import ThreadingHTTPServer
+        from wxr import sendapi
+        from wxr.web import server as web_server
+
+        old_cors = sendapi.CORS_ORIGIN
+        sendapi.CORS_ORIGIN = "*"
+        s1 = ThreadingHTTPServer(("127.0.0.1", 0), sendapi.H)
+        s2 = ThreadingHTTPServer(("127.0.0.1", 0), web_server.H)
+        s1.daemon_threads = True
+        s2.daemon_threads = True
+        p1, p2 = s1.server_address[1], s2.server_address[1]
+        self.assertNotEqual(p1, p2)
+        threading.Thread(target=s1.serve_forever, daemon=True).start()
+        threading.Thread(target=s2.serve_forever, daemon=True).start()
+        try:
+            with _u.urlopen(f"http://127.0.0.1:{p1}/", timeout=5) as r1:
+                html1 = r1.read().decode()
+                self.assertIn("wxr · 微信收发服务", html1)
+                self.assertEqual(r1.headers.get("Access-Control-Allow-Origin"), "*")
+            with _u.urlopen(f"http://127.0.0.1:{p2}/", timeout=5) as r2:
+                html2 = r2.read().decode()
+                self.assertNotEqual(html1, html2)
+                self.assertEqual(r2.headers.get("Access-Control-Allow-Origin"), "*")
+            req = _u.Request(f"http://127.0.0.1:{p1}/api/send", method="OPTIONS")
+            with _u.urlopen(req, timeout=5) as ro:
+                self.assertEqual(ro.status, 204)
+                self.assertEqual(ro.headers.get("Access-Control-Allow-Origin"), "*")
+        finally:
+            sendapi.CORS_ORIGIN = old_cors
+            s1.shutdown()
+            s1.server_close()
+            s2.shutdown()
+            s2.server_close()

@@ -109,16 +109,20 @@ make agent-run
 
 按下方「三步上手」抓到账号 32 字节主密钥并执行 `./wxr init` 后，即可同时使用历史数据库能力与其余服务。
 
-### 服务与端口一览
+### 服务与端口一览（双项目解耦，互不影响）
 
-| 端口 / 端点 | 启动命令 | 用途说明 | 修改方式 |
+`wxr sendapi`（`8779`）与 `wxr web`（`8777`）已在代码层完全解耦（共享语义层 `core`，互不依赖），可独立启动、各自演进前端 UI 与客户端：
+
+| 端口 / 端点 | 启动命令 | 用途说明 | 独立端口 / UI / 联调配置 |
 |---|---|---|---|
-| **`127.0.0.1:8779`** | `./wxr sendapi`（或 `make serve-send`） | **主收发与协议服务**：控制台 UI、发消息、好友/群/朋友圈/RawCGI、实时 SSE (`/api/events`) 与 Webhook 调度 | `--port` 或 `PORT=9000 make serve-send` |
-| **`127.0.0.1:8777`** | `./wxr web` | **聊天记录三栏 Web 界面**：历史会话浏览、全文搜索、AI 总结草稿（需 `wxr init` 密钥） | `--port` |
-| **`127.0.0.1:8778`** | DSH 插件加载后自动拉起 | **DeepSeek Harness 插件本地服务**：供左侧栏「微信记录」页面调用 | `WX_BROWSER_PORT` 环境变量 |
+| **`127.0.0.1:8779`** | `./wxr sendapi`（或 `make serve-send`） | **项目 A · 收发与协议服务**：控制台 `sendapi_ui.html`、发消息、好友/群/朋友圈/RawCGI、实时 SSE `/api/events`、Webhook | `--port` / `WXR_SENDAPI_PORT` / `SEND_PORT=`；`--ui` / `WXR_SENDAPI_UI`；`--cors` / `WXR_CORS=1` |
+| **`127.0.0.1:8777`** | `./wxr web`（或 `make serve-web`） | **项目 B · 历史助手 Web 服务**：三栏界面 `web/ui.html`、历史浏览、全文搜索、AI 总结与回复建议（需 `wxr init`） | `--port` / `WXR_WEB_PORT` / `WEB_PORT=`；`--ui` / `WXR_WEB_UI`（自带 CORS） |
+| **`127.0.0.1:8778`** | DSH 插件加载后自动拉起 | **DeepSeek Harness 插件本地服务**：供左侧栏「微信记录」页面调用 | 环境变量 `WX_BROWSER_PORT` |
 | **`127.0.0.1:8765`** | `./wxr serve` | **离线导出浏览与搜索服务**：托管 `wxr html` 生成的 `export/` 静态页 | `./wxr serve <端口>` |
 | **自定义（如 `:9000`）** | 你自己的接收端服务 | **Webhook 接收端示例地址**：配合 `--webhook http://127.0.0.1:9000/wechat-hook` 使用，仓库不内置监听 `9000` | `--webhook` 参数 |
-| **Unix Domain Socket** | `make agent-run` 后自动创建 | `wxagent.sock`（位于微信容器 `tmp/wxagent.sock` 或 `$TMPDIR/wxagent.sock`），`wxagent.dylib` 进程内通信入口 | `WXR_AGENT_SOCK` 环境变量 |
+| **Unix Domain Socket** | `make agent-run` 后创建 | `wxagent.sock`（位于微信容器 `tmp/wxagent.sock` 或 `$TMPDIR/wxagent.sock`），`wxagent.dylib` 进程内通信入口 | `WXR_AGENT_SOCK` 环境变量 |
+
+> 开发独立前端/客户端时（如 Vite/React/Electron 跑在 `:5173` 或 `:3000`），可用 `./wxr sendapi --port 8779 --cors` 直接跨域联调 `8779`，或同时另开终端跑 `./wxr web --port 8777`，两个端口与模块互不干扰。
 
 ---
 
