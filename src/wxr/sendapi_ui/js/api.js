@@ -1,5 +1,5 @@
 /**
- * HTTP / SSE 客户端工具 + JSON 语法高亮 + 多语言代码片段生成
+ * HTTP / SSE 客户端工具 + JSON 树折叠/高亮 + 多语言代码片段生成
  */
 
 const TOKEN_STORAGE_KEY = "wxr_sendapi_token";
@@ -92,6 +92,46 @@ export function highlightJson(objOrText) {
   );
 }
 
+/**
+ * 可折叠交互式 JSON 树渲染（默认展开前 2 层，深层或长数组可点击展开）
+ */
+export function renderJsonTree(val, keyName = null, depth = 0) {
+  const keyHtml = keyName !== null ? `<span class="jk">"${escapeHtml(keyName)}"</span>: ` : "";
+
+  if (val === null) return `<div class="jrow">${keyHtml}<span class="jl">null</span></div>`;
+  if (typeof val === "boolean") return `<div class="jrow">${keyHtml}<span class="jb">${val}</span></div>`;
+  if (typeof val === "number") return `<div class="jrow">${keyHtml}<span class="jn">${val}</span></div>`;
+  if (typeof val === "string") {
+    return `<div class="jrow">${keyHtml}<span class="js">"${escapeHtml(val)}"</span></div>`;
+  }
+
+  const isArr = Array.isArray(val);
+  const entries = isArr ? val.map((v, i) => [String(i), v]) : Object.entries(val);
+  const openBr = isArr ? "[" : "{";
+  const closeBr = isArr ? "]" : "}";
+
+  if (!entries.length) {
+    return `<div class="jrow">${keyHtml}<span class="jmeta">${openBr}${closeBr}</span></div>`;
+  }
+
+  const collapsed = depth >= 2 || (isArr && entries.length > 25);
+  const summary = isArr ? `${entries.length} items` : `${entries.length} keys`;
+  const children = entries
+    .map(([k, v]) => renderJsonTree(v, isArr ? null : k, depth + 1))
+    .join("");
+
+  return `
+    <div class="jwrap" data-jcollapsed="${collapsed ? "1" : "0"}">
+      <div class="jrow">
+        <button type="button" class="jtoggle" data-jtoggle="1">${collapsed ? "▸" : "▾"}</button>
+        <span>${keyHtml}${openBr}</span>
+        <span class="jmeta ${collapsed ? "" : "hidden"}" data-jmeta="1"> ${summary} ${closeBr}</span>
+      </div>
+      <div class="jnode ${collapsed ? "hidden" : ""}" data-jbody="1">${children}</div>
+      <div class="${collapsed ? "hidden" : ""}" data-jend="1">${closeBr}</div>
+    </div>`;
+}
+
 export function generateSnippet(lang, method, fullPath, bodyText) {
   const origin = location.origin;
   const url = `${origin}${fullPath}`;
@@ -125,7 +165,6 @@ export function generateSnippet(lang, method, fullPath, bodyText) {
     return `const res = await fetch("${url}", {\n  ${optLines.join(",\n  ").replace(/\n/g, "\n  ")}\n});\nconst data = await res.json();\nconsole.log(data);`;
   }
 
-  // python
   if (isSSE) {
     return `import urllib.request\n\nwith urllib.request.urlopen("${withTokenQuery(url)}") as resp:\n    for line in resp:\n        print(line.decode().rstrip())`;
   }
@@ -135,3 +174,32 @@ export function generateSnippet(lang, method, fullPath, bodyText) {
   }
   return `import requests\n\nres = requests.${httpMethod.toLowerCase()}(\n    "${url}",\n    json=${bodyText || "{}"}${hdrLine}\n)\nprint(res.json())`;
 }
+
+export function downloadJsonFile(filename, data) {
+  const txt = typeof data === "string" ? data : JSON.stringify(data, null, 2);
+  const blob = new Blob([txt], { type: "application/json;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+export const WEBHOOK_9000_CMD = `python3 - <<'PY'
+import hashlib, hmac, json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+SECRET = b"123456"
+
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        sig = self.headers.get("X-WXR-Signature", "")
+        ok = hmac.compare_digest("sha256=" + hmac.new(SECRET, body, hashlib.sha256).hexdigest(), sig)
+        print(f"\\n=== {self.path} | sig_ok={ok} ===", flush=True)
+        print(json.dumps(json.loads(body), ensure_ascii=False, indent=2), flush=True)
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+    def log_message(self, *a): pass
+
+HTTPServer(("127.0.0.1", 9000), H).serve_forever()
+PY`;

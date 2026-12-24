@@ -80,6 +80,10 @@ export const API_GROUPS = [
           { name: "chat", default: "", hint: "可选，过滤指定 wxid 或 @chatroom" },
           { name: "seconds", default: "600", hint: "连接最长保持秒数" },
         ],
+        presets: [
+          { label: "免密钥实时流", query: { mode: "sync", chat: "", seconds: "600" } },
+          { label: "数据库轮询流", query: { mode: "db", chat: "", seconds: "300" } },
+        ],
       },
       {
         id: "webhook-get",
@@ -153,6 +157,11 @@ export const API_GROUPS = [
           via: "cgi",
           dry: false,
         },
+        presets: [
+          { label: "filehelper · cgi", body: { wxid: "filehelper", text: "hello via cgi", via: "cgi", dry: false } },
+          { label: "filehelper · core", body: { wxid: "filehelper", text: "hello via core", via: "core", dry: false } },
+          { label: "干跑校验 (dry)", body: { wxid: "filehelper", text: "dry check", via: "core", dry: true } },
+        ],
       },
       {
         id: "revoke",
@@ -202,6 +211,12 @@ export const API_GROUPS = [
           { name: "detail", default: "1", hint: "1 补全昵称与头像，0 仅返回 wxid" },
           { name: "limit", default: "50", hint: "返回条数上限" },
           { name: "refresh", default: "0", hint: "1 强制绕过 120s 缓存刷新" },
+        ],
+        presets: [
+          { label: "仅好友", query: { kind: "friend", q: "", detail: "1", limit: "100", refresh: "0" } },
+          { label: "仅群聊", query: { kind: "chatroom", q: "", detail: "1", limit: "100", refresh: "0" } },
+          { label: "仅公众号", query: { kind: "official", q: "", detail: "1", limit: "100", refresh: "0" } },
+          { label: "极速拉 wxid", query: { kind: "all", q: "", detail: "0", limit: "500", refresh: "0" } },
         ],
       },
       {
@@ -404,6 +419,10 @@ export const API_GROUPS = [
         keyless: true,
         desc: "支持纯文本、网页卡片或完整 XML；测试建议设置 privacy=1（仅自己可见）。",
         defaultBody: { text: "wxr 自动化测试动态", privacy: 1 },
+        presets: [
+          { label: "仅自己可见测试", body: { text: "wxr 自动化测试动态", privacy: 1 } },
+          { label: "分享链接卡片", body: { text: "推荐阅读", url: "https://example.com", title: "示例卡片", privacy: 1 } },
+        ],
       },
       {
         id: "sns-like",

@@ -14,7 +14,7 @@
       <div class="brand">
         <span class="brand-logo" aria-hidden="true">WX</span>
         <div class="brand-meta">
-          <div class="brand-title">wxr · 收发服务</div>
+          <div class="brand-title">wxr · 收发服务 <span class="port-tag">:8779</span></div>
           <div class="brand-sub">WeChat macOS 4.2 · API &amp; Realtime Console</div>
         </div>
       </div>
@@ -68,6 +68,16 @@
         <button class="btn ghost" id="btn-token-clear">清空</button>
         <button class="btn primary" id="btn-token-save">保存并刷新状态</button>
       </div>
+    </div>
+  </div>
+
+  <div id="history-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="history-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="history-modal-title">最近历史消息</h3>
+        <button class="icon-btn" id="btn-history-close" aria-label="关闭">✕</button>
+      </div>
+      <div id="history-modal-body" style="margin-top:10px;overflow-y:auto;max-height:60vh"></div>
     </div>
   </div>
 

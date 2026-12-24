@@ -1,19 +1,49 @@
 import { ALL_ENDPOINTS } from "./catalog.js";
-import { apiRequest, buildPathWithQuery, generateSnippet, getToken, setToken, withTokenQuery } from "./api.js";
-import { getEffectiveQuery, renderConsole, renderExplorer, renderGuide, renderStreamItem } from "./components.js";
+import {
+  WEBHOOK_9000_CMD,
+  apiRequest,
+  buildPathWithQuery,
+  downloadJsonFile,
+  escapeHtml,
+  generateSnippet,
+  getToken,
+  setToken,
+  withTokenQuery,
+} from "./api.js";
+import {
+  getEffectiveQuery,
+  matchesStreamFilter,
+  renderConsole,
+  renderExplorer,
+  renderGuide,
+  renderStreamItem,
+} from "./components.js";
 
 const THEME_KEY = "wxr_sendapi_theme";
+const FAV_KEY = "wxr_sendapi_favs";
+
+function loadFavorites() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(FAV_KEY) || "[]");
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
 
 const state = {
   tab: "explorer", // explorer | console | guide
   selectedId: "resolve",
   search: "",
   catalogFilter: "all",
+  favorites: loadFavorites(),
+  collapsedGroups: {},
   queryMap: {},
   bodyMap: {},
+  bodyView: "form", // form | json
   respMap: {},
   snippetLang: "curl",
-  respTab: "pretty", // pretty | headers | raw
+  respTab: "tree", // tree | pretty | headers | raw
   loading: false,
   history: [],
   sseActive: null,
@@ -25,13 +55,17 @@ const state = {
   consoleVia: "cgi",
   consoleDry: false,
   consoleSendOut: null,
+  consoleListSource: "friends", // friends | chats
   friends: [],
+  chats: [],
   friendQ: "",
   friendKind: "all",
-  friendsHint: "",
+  listHint: "",
   consoleEs: null,
   consoleSseStatus: "未连接",
   consoleFilter: "",
+  streamFilter: "all",
+  autoScroll: true,
   consoleEvents: [],
   webhook: null,
   agentLogText: "",
@@ -135,16 +169,18 @@ function currentEndpoint() {
 async function runCurrentEndpoint() {
   const ep = currentEndpoint();
   if (ep.method === "SSE") return toggleExplorerSse(ep);
+  const querySnapshot = { ...(state.queryMap[ep.id] || {}) };
   const fullPath = buildPathWithQuery(ep.path, getEffectiveQuery(ep, state));
 
   let bodyObj = null;
+  let bodyRaw = "";
   if (ep.method === "POST") {
-    const raw =
+    bodyRaw =
       state.bodyMap[ep.id] !== undefined
         ? state.bodyMap[ep.id]
         : JSON.stringify(ep.defaultBody ?? {}, null, 2);
     try {
-      bodyObj = raw.trim() ? JSON.parse(raw) : {};
+      bodyObj = bodyRaw.trim() ? JSON.parse(bodyRaw) : {};
     } catch (err) {
       state.respMap[ep.id] = { status: 400, error: `JSON 语法错误: ${err.message}` };
       showToast("JSON Body 语法有误", true);
@@ -162,6 +198,9 @@ async function runCurrentEndpoint() {
       epId: ep.id,
       method: ep.method,
       path: fullPath,
+      query: querySnapshot,
+      bodyRaw: bodyRaw || undefined,
+      resp: res,
       status: res.status,
       elapsedMs: res.elapsedMs,
     });
@@ -190,7 +229,7 @@ function toggleExplorerSse(ep) {
     if (state.tab === "explorer") render();
   };
   es.onmessage = (ev) => {
-    state.epSseLogs.push(`<span style="color:#7dd3fc">${new Date().toLocaleTimeString()}</span> ${ev.data}`);
+    state.epSseLogs.push(`<span style="color:#7dd3fc">${new Date().toLocaleTimeString()}</span> ${escapeHtml(ev.data)}`);
     if (state.epSseLogs.length > 150) state.epSseLogs.shift();
     const box = document.getElementById("ep-sse-box");
     if (box) {
@@ -226,6 +265,14 @@ function bindExplorer(ep) {
     };
   });
 
+  document.querySelectorAll("[data-toggle-group]").forEach((btn) => {
+    btn.onclick = () => {
+      const gid = btn.dataset.toggleGroup;
+      state.collapsedGroups[gid] = !state.collapsedGroups[gid];
+      render();
+    };
+  });
+
   document.querySelectorAll("[data-select-ep]").forEach((btn) => {
     btn.onclick = () => {
       if (state.sseActive) {
@@ -237,15 +284,81 @@ function bindExplorer(ep) {
     };
   });
 
+  document.getElementById("btn-star-ep")?.addEventListener("click", () => {
+    const idx = state.favorites.indexOf(ep.id);
+    if (idx >= 0) {
+      state.favorites.splice(idx, 1);
+      showToast("已取消收藏");
+    } else {
+      state.favorites.unshift(ep.id);
+      showToast("已收藏到顶部");
+    }
+    localStorage.setItem(FAV_KEY, JSON.stringify(state.favorites));
+    render();
+  });
+
+  document.querySelectorAll("[data-ep-preset]").forEach((btn) => {
+    btn.onclick = () => {
+      const preset = ep.presets[Number(btn.dataset.epPreset)];
+      if (!preset) return;
+      if (preset.query) state.queryMap[ep.id] = { ...preset.query };
+      if (preset.body) state.bodyMap[ep.id] = JSON.stringify(preset.body, null, 2);
+      render();
+      showToast(`已载入预设：${preset.label}`);
+    };
+  });
+
   document.querySelectorAll("[data-q-name]").forEach((inp) => {
     inp.oninput = () => {
       if (!state.queryMap[ep.id]) state.queryMap[ep.id] = {};
       state.queryMap[ep.id][inp.dataset.qName] = inp.value;
       const fullPath = buildPathWithQuery(ep.path, getEffectiveQuery(ep, state));
       const preview = document.getElementById("full-url-preview");
-      if (preview) preview.innerHTML = `<span class="url-origin">${location.origin}</span>${fullPath}`;
+      if (preview) preview.innerHTML = `<span class="url-origin">${escapeHtml(location.origin)}</span>${escapeHtml(fullPath)}`;
       updateSnippetBox(ep);
     };
+  });
+
+  document.querySelectorAll("[data-body-view]").forEach((btn) => {
+    btn.onclick = () => {
+      state.bodyView = btn.dataset.bodyView;
+      render();
+    };
+  });
+
+  document.querySelectorAll("[data-bf-key]").forEach((ctrl) => {
+    const handler = () => {
+      const raw =
+        state.bodyMap[ep.id] !== undefined
+          ? state.bodyMap[ep.id]
+          : JSON.stringify(ep.defaultBody ?? {}, null, 2);
+      let obj = {};
+      try {
+        obj = JSON.parse(raw);
+      } catch {
+        return;
+      }
+      const key = ctrl.dataset.bfKey;
+      const kind = ctrl.dataset.bfType;
+      if (kind === "boolean") {
+        obj[key] = ctrl.checked;
+        const lbl = ctrl.parentElement?.querySelector("span");
+        if (lbl) lbl.textContent = ctrl.checked ? "true" : "false";
+      } else if (kind === "number") {
+        obj[key] = ctrl.value === "" ? 0 : Number(ctrl.value);
+      } else if (kind === "json") {
+        try {
+          obj[key] = JSON.parse(ctrl.value);
+        } catch {
+          return;
+        }
+      } else {
+        obj[key] = ctrl.value;
+      }
+      state.bodyMap[ep.id] = JSON.stringify(obj, null, 2);
+      updateSnippetBox(ep);
+    };
+    ctrl.addEventListener(ctrl.type === "checkbox" ? "change" : "input", handler);
   });
 
   const bodyEl = document.getElementById("ep-body-editor");
@@ -268,12 +381,16 @@ function bindExplorer(ep) {
   }
 
   const fmtBtn = document.getElementById("btn-fmt-body");
-  if (fmtBtn && bodyEl) {
+  if (fmtBtn) {
     fmtBtn.onclick = () => {
+      const raw =
+        state.bodyMap[ep.id] !== undefined
+          ? state.bodyMap[ep.id]
+          : JSON.stringify(ep.defaultBody ?? {}, null, 2);
       try {
-        const formatted = JSON.stringify(JSON.parse(bodyEl.value), null, 2);
+        const formatted = JSON.stringify(JSON.parse(raw), null, 2);
         state.bodyMap[ep.id] = formatted;
-        bodyEl.value = formatted;
+        if (bodyEl) bodyEl.value = formatted;
         updateSnippetBox(ep);
         showToast("JSON 已格式化");
       } catch (err) {
@@ -282,14 +399,11 @@ function bindExplorer(ep) {
     };
   }
 
-  const rstBtn = document.getElementById("btn-reset-body");
-  if (rstBtn) {
-    rstBtn.onclick = () => {
-      delete state.bodyMap[ep.id];
-      render();
-      showToast("已恢复默认示例");
-    };
-  }
+  document.getElementById("btn-reset-body")?.addEventListener("click", () => {
+    delete state.bodyMap[ep.id];
+    render();
+    showToast("已恢复默认示例");
+  });
 
   document.getElementById("btn-copy-url")?.addEventListener("click", () => {
     const fullPath = buildPathWithQuery(ep.path, getEffectiveQuery(ep, state));
@@ -297,19 +411,12 @@ function bindExplorer(ep) {
     showToast("已复制完整 URL");
   });
 
-  const runBtn = document.getElementById("btn-run-ep");
-  if (runBtn) runBtn.onclick = runCurrentEndpoint;
-
-  const sseBtn = document.getElementById("btn-run-sse");
-  if (sseBtn) sseBtn.onclick = () => toggleExplorerSse(ep);
-
-  const clrSse = document.getElementById("btn-clear-ep-sse");
-  if (clrSse) {
-    clrSse.onclick = () => {
-      state.epSseLogs = [];
-      render();
-    };
-  }
+  document.getElementById("btn-run-ep")?.addEventListener("click", runCurrentEndpoint);
+  document.getElementById("btn-run-sse")?.addEventListener("click", () => toggleExplorerSse(ep));
+  document.getElementById("btn-clear-ep-sse")?.addEventListener("click", () => {
+    state.epSseLogs = [];
+    render();
+  });
 
   document.querySelectorAll("[data-snippet-lang]").forEach((btn) => {
     btn.onclick = () => {
@@ -325,41 +432,58 @@ function bindExplorer(ep) {
     };
   });
 
-  const copySnip = document.getElementById("btn-copy-snippet");
-  if (copySnip) {
-    copySnip.onclick = () => {
-      const txt = document.getElementById("snippet-preview")?.textContent || "";
-      navigator.clipboard.writeText(txt);
-      showToast("已复制代码片段");
+  document.getElementById("btn-copy-snippet")?.addEventListener("click", () => {
+    const txt = document.getElementById("snippet-preview")?.textContent || "";
+    navigator.clipboard.writeText(txt);
+    showToast("已复制代码片段");
+  });
+
+  document.getElementById("btn-copy-resp")?.addEventListener("click", () => {
+    const resp = state.respMap[ep.id];
+    if (!resp) return;
+    const txt = resp.json ? JSON.stringify(resp.json, null, 2) : resp.rawText || "";
+    navigator.clipboard.writeText(txt);
+    showToast("已复制响应内容");
+  });
+
+  document.getElementById("btn-dl-resp")?.addEventListener("click", () => {
+    const resp = state.respMap[ep.id];
+    if (!resp) return;
+    downloadJsonFile(`wxr-${ep.id}.json`, resp.json ?? resp.rawText ?? {});
+    showToast("已导出 JSON 文件");
+  });
+
+  const respViewer = document.getElementById("resp-viewer");
+  if (respViewer) {
+    respViewer.onclick = (e) => {
+      const btn = e.target.closest("[data-jtoggle]");
+      if (!btn) return;
+      const wrap = btn.closest(".jwrap");
+      if (!wrap) return;
+      const collapsed = wrap.dataset.jcollapsed === "1";
+      wrap.dataset.jcollapsed = collapsed ? "0" : "1";
+      btn.textContent = collapsed ? "▾" : "▸";
+      wrap.querySelector('[data-jmeta="1"]')?.classList.toggle("hidden", collapsed);
+      wrap.querySelector('[data-jbody="1"]')?.classList.toggle("hidden", !collapsed);
+      wrap.querySelector('[data-jend="1"]')?.classList.toggle("hidden", !collapsed);
     };
   }
 
-  const copyResp = document.getElementById("btn-copy-resp");
-  if (copyResp) {
-    copyResp.onclick = () => {
-      const resp = state.respMap[ep.id];
-      if (!resp) return;
-      const txt = resp.json ? JSON.stringify(resp.json, null, 2) : resp.rawText || "";
-      navigator.clipboard.writeText(txt);
-      showToast("已复制响应内容");
-    };
-  }
-
-  const clrHist = document.getElementById("btn-clear-hist");
-  if (clrHist) {
-    clrHist.onclick = () => {
-      state.history = [];
-      render();
-    };
-  }
+  document.getElementById("btn-clear-hist")?.addEventListener("click", () => {
+    state.history = [];
+    render();
+  });
 
   document.querySelectorAll("[data-hist-idx]").forEach((li) => {
     li.onclick = () => {
       const item = state.history[Number(li.dataset.histIdx)];
-      if (item) {
-        state.selectedId = item.epId;
-        render();
-      }
+      if (!item) return;
+      state.selectedId = item.epId;
+      if (item.query) state.queryMap[item.epId] = { ...item.query };
+      if (item.bodyRaw !== undefined) state.bodyMap[item.epId] = item.bodyRaw;
+      if (item.resp) state.respMap[item.epId] = item.resp;
+      render();
+      showToast("已恢复该次请求与响应");
     };
   });
 }
@@ -377,20 +501,66 @@ function updateSnippetBox(ep) {
 }
 
 /* ── Console Actions ──────────────────────────────────────── */
-async function loadFriends() {
-  state.friendsHint = "加载中…";
+async function loadConsoleList() {
+  state.listHint = "加载中…";
   render();
-  const q = encodeURIComponent(state.friendQ.trim());
-  const kind = encodeURIComponent(state.friendKind);
-  const res = await apiRequest("GET", `/api/friends?kind=${kind}&q=${q}&detail=1&limit=80`);
-  if (res.json && res.json.ok) {
-    state.friends = res.json.friends || [];
-    state.friendsHint = state.friends.length ? "" : "无匹配联系人";
+  if (state.consoleListSource === "chats") {
+    const res = await apiRequest("GET", "/api/chats?limit=150");
+    if (res.json && res.json.ok) {
+      state.chats = res.json.chats || [];
+      state.listHint = state.chats.length ? "" : "暂无会话";
+    } else {
+      state.chats = [];
+      state.listHint = (res.json && res.json.error) || `HTTP ${res.status}`;
+    }
   } else {
-    state.friends = [];
-    state.friendsHint = (res.json && res.json.error) || `HTTP ${res.status}`;
+    const q = encodeURIComponent(state.friendQ.trim());
+    const kind = encodeURIComponent(state.friendKind);
+    const res = await apiRequest("GET", `/api/friends?kind=${kind}&q=${q}&detail=1&limit=80`);
+    if (res.json && res.json.ok) {
+      state.friends = res.json.friends || [];
+      state.listHint = state.friends.length ? "" : "无匹配联系人";
+    } else {
+      state.friends = [];
+      state.listHint = (res.json && res.json.error) || `HTTP ${res.status}`;
+    }
   }
   if (state.tab === "console") render();
+}
+
+async function openChatHistory(chatId, label) {
+  const modal = document.getElementById("history-modal");
+  const title = document.getElementById("history-modal-title");
+  const body = document.getElementById("history-modal-body");
+  title.textContent = `最近历史消息 · ${label || chatId}`;
+  body.innerHTML = '<div class="empty-hint">加载中…</div>';
+  modal.classList.remove("hidden");
+
+  const res = await apiRequest("GET", `/api/messages?chat=${encodeURIComponent(chatId)}&limit=25`);
+  if (!res.json || !res.json.ok) {
+    body.innerHTML = `<div class="empty-hint" style="color:var(--err)">${escapeHtml(
+      (res.json && res.json.error) || `HTTP ${res.status}`
+    )}</div>`;
+    return;
+  }
+  const msgs = res.json.messages || [];
+  if (!msgs.length) {
+    body.innerHTML = '<div class="empty-hint">暂无消息记录</div>';
+    return;
+  }
+  body.innerHTML = msgs
+    .map((m) => {
+      const ts = m.ts ? new Date(m.ts * 1000).toLocaleString() : "";
+      return `
+        <div class="ev-row ${m.mine ? "mine" : ""}" style="background:var(--bg-1);border-color:var(--border-1);color:var(--fg-1)">
+          <div class="ev-meta" style="color:var(--fg-3)">
+            <span>${escapeHtml(m.mine ? "我" : m.from || m.sender || "")}</span>
+            <span>${escapeHtml(ts)} · ${escapeHtml(m.type || "")}</span>
+          </div>
+          <div class="ev-text" style="color:var(--fg-1)">${escapeHtml(m.text || `[${m.type || "消息"}]`)}</div>
+        </div>`;
+    })
+    .join("");
 }
 
 async function loadAgentLog() {
@@ -432,10 +602,10 @@ function startConsoleSse() {
     state.consoleEvents.push(d);
     if (state.consoleEvents.length > 200) state.consoleEvents.shift();
     const box = document.getElementById("c-stream-box");
-    if (box) {
+    if (box && matchesStreamFilter(d, state.streamFilter)) {
       if (box.querySelector(".resp-empty")) box.innerHTML = "";
       box.insertAdjacentHTML("beforeend", renderStreamItem(d));
-      box.scrollTop = box.scrollHeight;
+      if (state.autoScroll) box.scrollTop = box.scrollHeight;
     }
   };
 }
@@ -471,6 +641,7 @@ function bindConsole() {
           dry: state.consoleDry,
         });
         state.consoleSendOut = res.json || { status: res.status, raw: res.rawText };
+        if (res.json && res.json.ok && !state.consoleDry) state.consoleText = "";
         showToast(res.json && res.json.ok ? "发送成功" : "发送失败", !(res.json && res.json.ok));
         render();
       } finally {
@@ -479,24 +650,56 @@ function bindConsole() {
     };
   }
 
-  document.getElementById("c-load-friends")?.addEventListener("click", loadFriends);
+  document.getElementById("c-pat-btn")?.addEventListener("click", async () => {
+    const target = state.consoleChat.trim();
+    if (!target) return showToast("请先填写目标 wxid", true);
+    const res = await apiRequest("POST", "/api/pat", { chat: target, patted: target });
+    state.consoleSendOut = res.json || { status: res.status, raw: res.rawText };
+    showToast(res.json && res.json.ok ? "已拍一拍" : "拍一拍失败", !(res.json && res.json.ok));
+    render();
+  });
+
+  document.querySelectorAll("[data-list-src]").forEach((btn) => {
+    btn.onclick = () => {
+      state.consoleListSource = btn.dataset.listSrc;
+      loadConsoleList();
+    };
+  });
+
+  document.getElementById("c-load-list")?.addEventListener("click", loadConsoleList);
   const fq = document.getElementById("c-fq");
   if (fq) fq.oninput = () => (state.friendQ = fq.value);
   const fk = document.getElementById("c-fkind");
   if (fk) {
     fk.onchange = () => {
       state.friendKind = fk.value;
-      loadFriends();
+      loadConsoleList();
     };
   }
 
   document.querySelectorAll("[data-pick-wxid]").forEach((li) => {
-    li.onclick = () => {
+    li.onclick = (e) => {
+      const histBtn = e.target.closest("[data-view-hist]");
+      if (histBtn) {
+        e.stopPropagation();
+        openChatHistory(histBtn.dataset.viewHist, histBtn.dataset.viewName);
+        return;
+      }
       state.consoleChat = li.dataset.pickWxid;
       render();
       document.getElementById("c-text")?.focus();
     };
   });
+
+  document.querySelectorAll("[data-stream-filter]").forEach((btn) => {
+    btn.onclick = () => {
+      state.streamFilter = btn.dataset.streamFilter;
+      render();
+    };
+  });
+
+  const autoEl = document.getElementById("c-autoscroll");
+  if (autoEl) autoEl.onchange = () => (state.autoScroll = autoEl.checked);
 
   const streamBox = document.getElementById("c-stream-box");
   if (streamBox) {
@@ -537,6 +740,11 @@ function bindConsole() {
   document.getElementById("c-sse-clear")?.addEventListener("click", () => {
     state.consoleEvents = [];
     render();
+  });
+
+  document.getElementById("wh-copy-9000")?.addEventListener("click", () => {
+    navigator.clipboard.writeText(WEBHOOK_9000_CMD);
+    showToast("已复制 9000 本地接收脚本");
   });
 
   document.getElementById("wh-save")?.addEventListener("click", async () => {
@@ -590,6 +798,12 @@ function init() {
   };
   document.getElementById("pill-sync").onclick = refreshGlobalStatus;
 
+  const histModal = document.getElementById("history-modal");
+  document.getElementById("btn-history-close").onclick = () => histModal.classList.add("hidden");
+  histModal.onclick = (e) => {
+    if (e.target === histModal) histModal.classList.add("hidden");
+  };
+
   const modal = document.getElementById("token-modal");
   const inp = document.getElementById("input-token");
   document.getElementById("btn-token").onclick = () => {
@@ -615,6 +829,10 @@ function init() {
   };
 
   window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      modal.classList.add("hidden");
+      histModal.classList.add("hidden");
+    }
     if ((e.metaKey || e.ctrlKey) && e.key === "1") { e.preventDefault(); switchTab("explorer"); }
     if ((e.metaKey || e.ctrlKey) && e.key === "2") { e.preventDefault(); switchTab("console"); }
     if ((e.metaKey || e.ctrlKey) && e.key === "3") { e.preventDefault(); switchTab("guide"); }

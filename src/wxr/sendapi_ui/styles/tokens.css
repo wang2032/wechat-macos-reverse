@@ -20,10 +20,10 @@
   --warn: #eab308;
   --err: #ef4444;
 
-  /* Code & Terminal surface tokens (shared across dark/light themes) */
-  --code-bg: #0b0f17;
-  --code-surface: #121824;
-  --code-border: rgba(255, 255, 255, 0.09);
+  /* Code & Terminal surface tokens */
+  --code-bg: #0a0e16;
+  --code-surface: #111826;
+  --code-border: rgba(255, 255, 255, 0.08);
   --code-fg: #e2e8f0;
   --code-muted: #94a3b8;
   --code-subtle: #64748b;
@@ -36,16 +36,16 @@
 }
 
 html[data-theme="dark"] {
-  --bg-1: #090c12;
+  --bg-1: #080b11;
   --bg-2: #0f141e;
-  --bg-3: #161d2b;
-  --bg-elevated: #1e2738;
+  --bg-3: #161e2e;
+  --bg-elevated: #1e283c;
 
   --border-1: rgba(255, 255, 255, 0.08);
   --border-2: rgba(255, 255, 255, 0.16);
 
   --fg-1: #f3f6fc;
-  --fg-2: #9aa5b8;
+  --fg-2: #a0abc0;
   --fg-3: #647084;
 
   --accent: #3b82f6;
@@ -55,9 +55,9 @@ html[data-theme="dark"] {
 }
 
 html[data-theme="light"] {
-  --bg-1: #f4f6fa;
+  --bg-1: #f3f6fb;
   --bg-2: #ffffff;
-  --bg-3: #eef2f7;
+  --bg-3: #edf1f7;
   --bg-elevated: #e2e8f0;
 
   --border-1: rgba(15, 23, 42, 0.09);
@@ -70,5 +70,5 @@ html[data-theme="light"] {
   --accent: #2563eb;
   --accent-hover: #1d4ed8;
   --accent-soft: rgba(37, 99, 235, 0.10);
-  --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --card-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
 }
