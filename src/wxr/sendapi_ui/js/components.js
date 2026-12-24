@@ -6,6 +6,7 @@ export function renderExplorer(root, state, actions) {
   const kw = state.search.trim().toLowerCase();
   const filterMode = state.catalogFilter;
 
+  let matchedCount = 0;
   const sidebarHtml = API_GROUPS.map((g) => {
     const eps = g.endpoints.filter((e) => {
       if (filterMode === "keyless" && !e.keyless) return false;
@@ -15,6 +16,7 @@ export function renderExplorer(root, state, actions) {
       if (!kw) return true;
       return `${e.title} ${e.path} ${e.proto} ${e.desc}`.toLowerCase().includes(kw);
     });
+    matchedCount += eps.length;
     if (!eps.length) return "";
     return `
       <div class="group-block">
@@ -25,9 +27,13 @@ export function renderExplorer(root, state, actions) {
         ${eps
           .map(
             (e) => `
-          <button class="ep-item ${e.id === ep.id ? "active" : ""}" data-select-ep="${e.id}">
+          <button class="ep-item ${e.id === ep.id ? "active" : ""}" data-select-ep="${e.id}" title="${escapeHtml(e.method + " " + e.path)}">
             <span class="method-badge method-${e.method}">${e.method}</span>
-            <span class="ep-name" title="${escapeHtml(e.path)}">${escapeHtml(e.title)}</span>
+            <span class="ep-info">
+              <span class="ep-name">${escapeHtml(e.title)}</span>
+              <span class="ep-subpath">${escapeHtml(e.path)}</span>
+            </span>
+            <span class="ep-key-dot ${e.keyless ? "keyless" : "dbkey"}" title="${e.keyless ? "免密钥" : "需 wxr init"}"></span>
           </button>`
           )
           .join("")}
@@ -63,7 +69,7 @@ export function renderExplorer(root, state, actions) {
     <div class="explorer-layout">
       <aside class="pane pane-sidebar">
         <div class="sidebar-search">
-          <input id="ep-search" class="input" type="search" placeholder="搜索接口路径 / 名称 / cmdid…" value="${escapeHtml(state.search)}">
+          <input id="ep-search" class="input" type="search" placeholder="搜索路径 / 名称 / cmdid… (⌘K)" value="${escapeHtml(state.search)}">
           <div class="filter-chips">
             ${[
               ["all", "全部"],
@@ -77,6 +83,10 @@ export function renderExplorer(root, state, actions) {
                   `<button class="chip ${filterMode === k ? "active" : ""}" data-filter-chip="${k}">${label}</button>`
               )
               .join("")}
+          </div>
+          <div class="search-meta">
+            <span>共 ${matchedCount} / ${ALL_ENDPOINTS.length} 个接口</span>
+            <span>● 绿=免密钥 ● 黄=需库密钥</span>
           </div>
         </div>
         <div class="catalog-list">${sidebarHtml || '<div class="empty-hint">无匹配接口</div>'}</div>
@@ -100,7 +110,8 @@ export function renderExplorer(root, state, actions) {
 
             <div class="url-bar">
               <span class="method-badge method-${ep.method}">${ep.method}</span>
-              <div class="url-path" id="full-url-preview">${escapeHtml(fullPath)}</div>
+              <div class="url-path" id="full-url-preview"><span class="url-origin">${escapeHtml(location.origin)}</span>${escapeHtml(fullPath)}</div>
+              <button class="btn sm ghost" id="btn-copy-url" title="复制完整请求 URL">复制 URL</button>
               ${
                 ep.method === "SSE"
                   ? `<button class="btn primary" id="btn-run-sse">${
@@ -182,7 +193,7 @@ export function renderExplorer(root, state, actions) {
                 )
                 .join("")}
             </div>
-            <button class="btn sm ghost" id="btn-copy-snippet">复制代码</button>
+            <button class="btn sm" id="btn-copy-snippet">复制代码</button>
           </div>
           <pre class="code-pre" id="snippet-preview">${escapeHtml(snippet)}</pre>
         </div>
@@ -190,7 +201,7 @@ export function renderExplorer(root, state, actions) {
         <div class="resp-card">
           <div class="code-head">
             <div class="resp-status">
-              <span>${ep.method === "SSE" ? "实时事件流" : "响应结果"}</span>
+              <span>${ep.method === "SSE" ? "实时事件流" : "响应"}</span>
               ${renderStatusBadge(resp)}
               ${resp && resp.elapsedMs !== undefined ? `<span>${resp.elapsedMs} ms</span>` : ""}
               ${resp && resp.bytes !== undefined ? `<span>${resp.bytes} B</span>` : ""}
@@ -198,9 +209,20 @@ export function renderExplorer(root, state, actions) {
             <div class="row">
               ${
                 ep.method === "SSE"
-                  ? `<button class="btn sm ghost" id="btn-clear-ep-sse">清屏</button>`
-                  : `<button class="btn sm ghost" id="btn-toggle-raw">${state.rawView ? "高亮" : "Raw"}</button>
-                     <button class="btn sm ghost" id="btn-copy-resp">复制</button>`
+                  ? `<button class="btn sm" id="btn-clear-ep-sse">清屏</button>`
+                  : `<div class="subtabs">
+                       ${[
+                         ["pretty", "Pretty"],
+                         ["headers", "Headers"],
+                         ["raw", "Raw"],
+                       ]
+                         .map(
+                           ([m, label]) =>
+                             `<button class="subtab ${state.respTab === m ? "active" : ""}" data-resp-tab="${m}">${label}</button>`
+                         )
+                         .join("")}
+                     </div>
+                     <button class="btn sm" id="btn-copy-resp">复制</button>`
               }
             </div>
           </div>
@@ -209,9 +231,9 @@ export function renderExplorer(root, state, actions) {
               ? `<div class="resp-body" id="ep-sse-box">${
                   state.epSseLogs.length
                     ? state.epSseLogs.map((l) => `<div style="margin-bottom:6px">${l}</div>`).join("")
-                    : '<span style="color:#647084">点击上方「连接实时流」查看 newsync 实时推送帧…</span>'
+                    : `<div class="resp-empty"><div>点击「连接实时流」接收 newsync 实时推送帧</div><div style="font-size:11px">免 SQLite 密钥 · 支持按 chat 过滤</div></div>`
                 }</div>`
-              : `<pre class="resp-body" id="resp-viewer">${renderResponseBody(resp, state.rawView)}</pre>`
+              : `<pre class="resp-body" id="resp-viewer">${renderResponseBody(resp, state.respTab)}</pre>`
           }
         </div>
       </aside>
@@ -237,10 +259,15 @@ function renderStatusBadge(resp) {
   return `<span class="http-badge ${cls}">HTTP ${resp.status}</span>`;
 }
 
-function renderResponseBody(resp, rawView) {
-  if (!resp) return '<span style="color:#647084">点击「发送请求」查看实时响应…</span>';
+function renderResponseBody(resp, respTab) {
+  if (!resp) {
+    return `<div class="resp-empty"><div>点击「发送请求」或按 ⌘↵ 查看响应</div><div style="font-size:11px">自动携带 Token · 实时统计耗时与负载</div></div>`;
+  }
   if (resp.error) return `<span style="color:#f87171">${escapeHtml(resp.error)}</span>`;
-  if (rawView || !resp.json) return escapeHtml(resp.rawText || "");
+  if (respTab === "headers") {
+    return highlightJson(resp.headers || {});
+  }
+  if (respTab === "raw" || !resp.json) return escapeHtml(resp.rawText || "");
   return highlightJson(resp.json);
 }
 
@@ -261,7 +288,7 @@ export function renderConsole(root, state, actions) {
             </div>
             <div class="section-body" style="display:flex;flex-direction:column;gap:8px">
               <input id="c-chat" class="input" placeholder="目标 wxid / 群@chatroom / filehelper / 备注" value="${escapeHtml(state.consoleChat)}">
-              <textarea id="c-text" class="textarea" style="min-height:92px" placeholder="消息正文（⌘↵ 发送）">${escapeHtml(state.consoleText)}</textarea>
+              <textarea id="c-text" class="textarea" style="min-height:96px" placeholder="消息正文（⌘↵ 发送）">${escapeHtml(state.consoleText)}</textarea>
               <div class="row">
                 <select id="c-via" class="select" style="width:auto">
                   ${["core", "cgi", "auto", "slot", "key"]
@@ -283,9 +310,7 @@ export function renderConsole(root, state, actions) {
           <div class="panel-block" style="margin-top:14px">
             <div class="section-head">
               <span>在线通讯录 (/api/friends)</span>
-              <div class="row">
-                <button class="btn sm ghost" id="c-load-friends">刷新</button>
-              </div>
+              <button class="btn sm ghost" id="c-load-friends">刷新</button>
             </div>
             <div class="section-body" style="padding:8px">
               <div class="row" style="margin-bottom:8px">
@@ -325,10 +350,10 @@ export function renderConsole(root, state, actions) {
         <div class="section-head" style="padding:10px 14px">
           <div class="row">
             <span>newsync 实时消息流 (/api/events?mode=sync)</span>
-            <span class="tag-pill">${escapeHtml(state.consoleSseStatus)}</span>
+            <span class="tag-pill ${state.consoleEs ? "keyless" : ""}">${escapeHtml(state.consoleSseStatus)}</span>
           </div>
           <div class="row">
-            <input id="c-filter" class="input" style="width:170px;padding:4px 8px" placeholder="过滤会话 wxid" value="${escapeHtml(state.consoleFilter)}">
+            <input id="c-filter" class="input" style="width:165px;padding:4px 8px" placeholder="过滤会话 wxid" value="${escapeHtml(state.consoleFilter)}">
             <button class="btn sm" id="c-sse-toggle">${state.consoleEs ? "断开" : "连接"}</button>
             <button class="btn sm ghost" id="c-sse-clear">清屏</button>
           </div>
@@ -337,7 +362,7 @@ export function renderConsole(root, state, actions) {
           ${
             state.consoleEvents.length
               ? state.consoleEvents.map(renderStreamItem).join("")
-              : '<div class="empty-hint">等待微信新消息到达…（免 SQLite 密钥，直接拦截内存 NewSyncResponse）</div>'
+              : '<div class="resp-empty"><div>等待微信新消息到达…</div><div style="font-size:11px">免 SQLite 密钥 · 直接拦截内存 NewSyncResponse</div></div>'
           }
         </div>
       </section>
@@ -390,13 +415,24 @@ export function renderStreamItem(ev) {
     return `<div class="ev-row"><div class="ev-meta"><span>${escapeHtml(ev.type || "event")}</span></div><div class="ev-text">${escapeHtml(JSON.stringify(ev))}</div></div>`;
   }
   const t = ev.ts ? new Date(ev.ts * 1000).toLocaleTimeString() : "";
+  const chat = ev.chat || "";
   return `
-    <div class="ev-row ${ev.mine ? "mine" : ""}" data-stream-chat="${escapeHtml(ev.chat || "")}">
+    <div class="ev-row ${ev.mine ? "mine" : ""}">
       <div class="ev-meta">
-        <span>${escapeHtml(t)} · <strong>${escapeHtml(ev.chat || "")}</strong> (${escapeHtml(ev.sender || "")})</span>
+        <span>${escapeHtml(t)} · <strong>${escapeHtml(chat)}</strong> (${escapeHtml(ev.sender || "")})</span>
         <span>${escapeHtml(ev.kind || "")} · seq=${ev.seq ?? "?"} · new_msg_id=${ev.new_msg_id ?? "?"}</span>
       </div>
       <div class="ev-text">${escapeHtml(ev.text || ev.push_content || "[非文本消息]")}</div>
+      <div class="ev-actions">
+        <button class="ev-chip-btn" data-reply-chat="${escapeHtml(chat)}">回复此会话</button>
+        ${
+          ev.new_msg_id
+            ? `<button class="ev-chip-btn" data-fill-revoke='${escapeHtml(
+                JSON.stringify({ chat, svr_msg_id: ev.new_msg_id, create_time: ev.ts || 0 })
+              )}'>填入撤回</button>`
+            : ""
+        }
+      </div>
     </div>`;
 }
 

@@ -1,5 +1,5 @@
 import { ALL_ENDPOINTS } from "./catalog.js";
-import { apiRequest, buildPathWithQuery, getToken, setToken, withTokenQuery } from "./api.js";
+import { apiRequest, buildPathWithQuery, generateSnippet, getToken, setToken, withTokenQuery } from "./api.js";
 import { getEffectiveQuery, renderConsole, renderExplorer, renderGuide, renderStreamItem } from "./components.js";
 
 const THEME_KEY = "wxr_sendapi_theme";
@@ -13,7 +13,7 @@ const state = {
   bodyMap: {},
   respMap: {},
   snippetLang: "curl",
-  rawView: false,
+  respTab: "pretty", // pretty | headers | raw
   loading: false,
   history: [],
   sseActive: null,
@@ -38,6 +38,18 @@ const state = {
 };
 
 const workspace = document.getElementById("workspace");
+let toastTimer = null;
+
+function showToast(msg, isErr = false) {
+  const el = document.getElementById("toast");
+  if (!el) return;
+  el.textContent = msg;
+  el.className = "toast show" + (isErr ? " err" : "");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.className = "toast";
+  }, 2200);
+}
 
 function initTheme() {
   const saved = localStorage.getItem(THEME_KEY) || "dark";
@@ -49,6 +61,7 @@ function toggleTheme() {
   const next = cur === "dark" ? "light" : "dark";
   document.documentElement.setAttribute("data-theme", next);
   localStorage.setItem(THEME_KEY, next);
+  showToast(next === "dark" ? "已切换深色主题" : "已切换浅色主题");
 }
 
 function updateTokenBadge() {
@@ -134,6 +147,7 @@ async function runCurrentEndpoint() {
       bodyObj = raw.trim() ? JSON.parse(raw) : {};
     } catch (err) {
       state.respMap[ep.id] = { status: 400, error: `JSON 语法错误: ${err.message}` };
+      showToast("JSON Body 语法有误", true);
       render();
       return;
     }
@@ -229,7 +243,7 @@ function bindExplorer(ep) {
       state.queryMap[ep.id][inp.dataset.qName] = inp.value;
       const fullPath = buildPathWithQuery(ep.path, getEffectiveQuery(ep, state));
       const preview = document.getElementById("full-url-preview");
-      if (preview) preview.textContent = fullPath;
+      if (preview) preview.innerHTML = `<span class="url-origin">${location.origin}</span>${fullPath}`;
       updateSnippetBox(ep);
     };
   });
@@ -239,6 +253,17 @@ function bindExplorer(ep) {
     bodyEl.oninput = () => {
       state.bodyMap[ep.id] = bodyEl.value;
       updateSnippetBox(ep);
+    };
+    bodyEl.onkeydown = (e) => {
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const s = bodyEl.selectionStart;
+        const end = bodyEl.selectionEnd;
+        bodyEl.value = bodyEl.value.slice(0, s) + "  " + bodyEl.value.slice(end);
+        bodyEl.selectionStart = bodyEl.selectionEnd = s + 2;
+        state.bodyMap[ep.id] = bodyEl.value;
+        updateSnippetBox(ep);
+      }
     };
   }
 
@@ -250,8 +275,9 @@ function bindExplorer(ep) {
         state.bodyMap[ep.id] = formatted;
         bodyEl.value = formatted;
         updateSnippetBox(ep);
+        showToast("JSON 已格式化");
       } catch (err) {
-        alert("JSON 格式化失败: " + err.message);
+        showToast("JSON 格式化失败: " + err.message, true);
       }
     };
   }
@@ -261,8 +287,15 @@ function bindExplorer(ep) {
     rstBtn.onclick = () => {
       delete state.bodyMap[ep.id];
       render();
+      showToast("已恢复默认示例");
     };
   }
+
+  document.getElementById("btn-copy-url")?.addEventListener("click", () => {
+    const fullPath = buildPathWithQuery(ep.path, getEffectiveQuery(ep, state));
+    navigator.clipboard.writeText(`${location.origin}${fullPath}`);
+    showToast("已复制完整 URL");
+  });
 
   const runBtn = document.getElementById("btn-run-ep");
   if (runBtn) runBtn.onclick = runCurrentEndpoint;
@@ -285,13 +318,19 @@ function bindExplorer(ep) {
     };
   });
 
+  document.querySelectorAll("[data-resp-tab]").forEach((btn) => {
+    btn.onclick = () => {
+      state.respTab = btn.dataset.respTab;
+      render();
+    };
+  });
+
   const copySnip = document.getElementById("btn-copy-snippet");
   if (copySnip) {
     copySnip.onclick = () => {
       const txt = document.getElementById("snippet-preview")?.textContent || "";
       navigator.clipboard.writeText(txt);
-      copySnip.textContent = "已复制 ✓";
-      setTimeout(() => (copySnip.textContent = "复制代码"), 1200);
+      showToast("已复制代码片段");
     };
   }
 
@@ -302,16 +341,7 @@ function bindExplorer(ep) {
       if (!resp) return;
       const txt = resp.json ? JSON.stringify(resp.json, null, 2) : resp.rawText || "";
       navigator.clipboard.writeText(txt);
-      copyResp.textContent = "已复制 ✓";
-      setTimeout(() => (copyResp.textContent = "复制"), 1200);
-    };
-  }
-
-  const rawBtn = document.getElementById("btn-toggle-raw");
-  if (rawBtn) {
-    rawBtn.onclick = () => {
-      state.rawView = !state.rawView;
-      render();
+      showToast("已复制响应内容");
     };
   }
 
@@ -334,8 +364,7 @@ function bindExplorer(ep) {
   });
 }
 
-async function updateSnippetBox(ep) {
-  const { generateSnippet } = await import("./api.js");
+function updateSnippetBox(ep) {
   const fullPath = buildPathWithQuery(ep.path, getEffectiveQuery(ep, state));
   const bodyText =
     state.bodyMap[ep.id] !== undefined
@@ -404,7 +433,7 @@ function startConsoleSse() {
     if (state.consoleEvents.length > 200) state.consoleEvents.shift();
     const box = document.getElementById("c-stream-box");
     if (box) {
-      if (box.querySelector(".empty-hint")) box.innerHTML = "";
+      if (box.querySelector(".resp-empty")) box.innerHTML = "";
       box.insertAdjacentHTML("beforeend", renderStreamItem(d));
       box.scrollTop = box.scrollHeight;
     }
@@ -442,6 +471,7 @@ function bindConsole() {
           dry: state.consoleDry,
         });
         state.consoleSendOut = res.json || { status: res.status, raw: res.rawText };
+        showToast(res.json && res.json.ok ? "发送成功" : "发送失败", !(res.json && res.json.ok));
         render();
       } finally {
         sendBtn.disabled = false;
@@ -464,8 +494,30 @@ function bindConsole() {
     li.onclick = () => {
       state.consoleChat = li.dataset.pickWxid;
       render();
+      document.getElementById("c-text")?.focus();
     };
   });
+
+  const streamBox = document.getElementById("c-stream-box");
+  if (streamBox) {
+    streamBox.onclick = (e) => {
+      const replyBtn = e.target.closest("[data-reply-chat]");
+      if (replyBtn) {
+        state.consoleChat = replyBtn.dataset.replyChat;
+        render();
+        document.getElementById("c-text")?.focus();
+        showToast(`已选中会话 ${state.consoleChat}`);
+        return;
+      }
+      const revBtn = e.target.closest("[data-fill-revoke]");
+      if (revBtn) {
+        state.bodyMap["revoke"] = JSON.stringify(JSON.parse(revBtn.dataset.fillRevoke), null, 2);
+        state.selectedId = "revoke";
+        switchTab("explorer");
+        showToast("已预填撤回参数");
+      }
+    };
+  }
 
   const cFilter = document.getElementById("c-filter");
   if (cFilter) cFilter.oninput = () => (state.consoleFilter = cFilter.value);
@@ -503,8 +555,9 @@ function bindConsole() {
       state.webhook = res.json;
       refreshGlobalStatus();
       render();
+      showToast("Webhook 配置已更新");
     } else {
-      alert((res.json && res.json.error) || `HTTP ${res.status}`);
+      showToast((res.json && res.json.error) || `HTTP ${res.status}`, true);
     }
   });
 
@@ -514,6 +567,7 @@ function bindConsole() {
       state.webhook = res.json;
       refreshGlobalStatus();
       render();
+      showToast("Webhook 已清空");
     }
   });
 
@@ -530,7 +584,10 @@ function init() {
   });
 
   document.getElementById("btn-theme").onclick = toggleTheme;
-  document.getElementById("pill-agent").onclick = refreshGlobalStatus;
+  document.getElementById("pill-agent").onclick = () => {
+    refreshGlobalStatus();
+    showToast("已刷新状态");
+  };
   document.getElementById("pill-sync").onclick = refreshGlobalStatus;
 
   const modal = document.getElementById("token-modal");
@@ -547,18 +604,25 @@ function init() {
     updateTokenBadge();
     modal.classList.add("hidden");
     refreshGlobalStatus();
+    showToast("已清空 Token");
   };
   document.getElementById("btn-token-save").onclick = () => {
     setToken(inp.value);
     updateTokenBadge();
     modal.classList.add("hidden");
     refreshGlobalStatus();
+    showToast("Token 已保存");
   };
 
   window.addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === "1") { e.preventDefault(); switchTab("explorer"); }
     if ((e.metaKey || e.ctrlKey) && e.key === "2") { e.preventDefault(); switchTab("console"); }
     if ((e.metaKey || e.ctrlKey) && e.key === "3") { e.preventDefault(); switchTab("guide"); }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (state.tab !== "explorer") switchTab("explorer");
+      document.getElementById("ep-search")?.focus();
+    }
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && state.tab === "explorer") {
       e.preventDefault();
       runCurrentEndpoint();
