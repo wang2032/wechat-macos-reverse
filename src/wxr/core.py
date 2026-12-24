@@ -394,26 +394,40 @@ def _verify_receipt(display, text, timeout=6.0):
         return None
 
 
-def send(username, text, dry=False):
-    """发消息：agent（AF_UNIX + Qt 槽调用）优先，回落旧文件队列。
+def _looks_like_wxid(s: str) -> bool:
+    if not s:
+        return False
+    return (s == "filehelper" or s.endswith("@chatroom")
+            or s.startswith(("wxid_", "gh_")))
 
-    旧路径（wxsend.cmd/out）依赖 WxAgent 的文件轮询，无断言也无错误码；
-    新路径见 docs/SEND_DESIGN.md，能区分「没定位到输入框」和「槽调用失败」。
+
+def send(username, text, dry=False, via="core"):
+    """发消息：默认 via=core 走无 UI 底层 SendText 直发；
+    UI 方案（via=slot / key / auto 或旧文件队列）保留在仓库内按需显式指定。
     """
     if dry:                                   # dry 不该碰数据库：未配置也要能自检
         return {"ok": True, "target": username, "code": 0, "out": "[dry]", "err": "", "via": "dry"}
-    nm = names()
-    target = nm.get(username) or username
+    try:
+        nm = names()
+    except (Exception, SystemExit):
+        nm = {}
+    resolved = username if _looks_like_wxid(username) else resolve(username)
+    wxid = resolved if _looks_like_wxid(resolved) else (resolved if resolved != username else "")
+    target = nm.get(resolved) or nm.get(username) or username
     agent_err = ""
     try:
         from . import agent as A
         if A.available():
-            d = A.send(target, text, switch_chat=bool(username))
+            d = A.send(target, text, switch_chat=(via != "core" and bool(username)),
+                       via=via, wxid=wxid or None)
             receipt = _verify_receipt(target, text)
             return {"ok": True, "target": target, "code": 0, "out": d, "err": "",
-                    "via": "agent", "receipt": receipt}
-    except Exception as e:                       # agent 半路挂了就回落，别丢弃请求
+                    "via": d.get("via") or via or "core", "receipt": receipt}
+    except Exception as e:
         agent_err = str(e)
+        if via == "core":
+            return {"ok": False, "target": target, "code": getattr(e, "code", 5),
+                    "out": "", "err": agent_err, "via": "core"}
     inline = _inline_send(target, text)
     ok = inline.startswith("ok")
     out = {"ok": ok, "target": target, "code": 0 if ok else 5,

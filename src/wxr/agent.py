@@ -41,7 +41,10 @@ def call(op: str, timeout: float = 20.0, **params) -> dict:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
     try:
-        s.connect(str(path))
+        try:
+            s.connect(str(path))
+        except OSError as e:
+            raise AgentError(f"连不到 agent（{path}：{e}）：微信需要重启或重新注入", 7) from e
         s.sendall(line)
         buf = b""
         while b"\n" not in buf:
@@ -104,14 +107,13 @@ def capture(timeout: float = 5.0) -> dict:
 
 
 def send(chat: str, text: str, dry: bool = False, action: int = 0,
-         switch_chat: bool = False, timeout: float = 30.0) -> dict:
-    """发送。chat 是会话显示名或 wxid，agent 侧用它找会话；text 是正文。
-
-    返回 ok 只表示槽被调用（Qt 侧没有返回值语义）；真正是否送达由调用方用
-    DB 复核（core.send 里的 receipt 字段，见 docs/SEND_DESIGN.md §6）。
+         switch_chat: bool = False, timeout: float = 30.0,
+         via: str | None = "core", wxid: str | None = None) -> dict:
+    """发送。默认 via=core 走底层 Core SendText 直发（无 UI 层，不切窗口/不碰界面）；
+    仓库内仍保留 via=slot / key / auto 作为可选回退方案。
     """
     return call("send", timeout, chat=chat or "", text=text, dry=dry,
-                action=action, switch_chat=switch_chat)
+                action=action, switch_chat=switch_chat, via=via, wxid=wxid)
 
 
 def wait_ready(timeout: float = 30.0) -> bool:

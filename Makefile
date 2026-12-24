@@ -35,7 +35,7 @@ $(BUILD)/wxagent.dylib: tools/wxagent.mm | $(BUILD)
 
 # 静态自校验：不注入、不连微信，直接读 wechat.dylib 验证定位算法
 $(BUILD)/wxprobe: tools/wxagent.mm | $(BUILD)
-	$(CC) -O2 -DWXAGENT_CLI -fobjc-arc -o $@ $< -framework Cocoa -framework Foundation
+	$(CC) -O2 -DWXAGENT_CLI -fobjc-arc -o $@ $< -framework Cocoa -framework Foundation -lc++
 
 hook: build/wxhook.dylib
 

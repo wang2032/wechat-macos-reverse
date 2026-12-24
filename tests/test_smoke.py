@@ -111,6 +111,27 @@ class AgentCase(unittest.TestCase):
             else:
                 os.environ["WXR_AGENT_SOCK"] = old
 
+    def test_stale_socket_is_code7(self):
+        import socket as _sock
+        from wxr import agent as A
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        dead = os.path.join(tmp.name, "dead.sock")
+        s = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+        s.bind(dead)
+        s.close()  # 留下死 socket 文件，模拟微信重启前的残留
+        old = os.environ.get("WXR_AGENT_SOCK")
+        os.environ["WXR_AGENT_SOCK"] = dead
+        try:
+            with self.assertRaises(A.AgentError) as cm:
+                A.call("ping", 0.5)
+            self.assertEqual(cm.exception.code, 7)
+        finally:
+            if old is None:
+                os.environ.pop("WXR_AGENT_SOCK", None)
+            else:
+                os.environ["WXR_AGENT_SOCK"] = old
+
     def test_dry_send_never_touches_wechat(self):
         from wxr import core
         r = core.send("文件传输助手", "hello", dry=True)
@@ -208,6 +229,16 @@ class SendApiCase(unittest.TestCase):
         code, j = self._req("/api/send", {"chat": "", "text": ""})
         self.assertEqual(code, 400)
 
+    def test_send_rejects_bad_via(self):
+        code, j = self._req("/api/send", {"chat": "filehelper", "text": "hi", "via": "bogus"})
+        self.assertEqual(code, 400)
+        self.assertFalse(j["ok"])
+
+    def test_resolve_without_agent_is_503(self):
+        code, j = self._req("/api/resolve")
+        self.assertEqual(code, 503)
+        self.assertEqual(j["code"], 7)
+
     def test_messages_without_key_is_json_409(self):
         # wxr 的 ConfigError 继承 SystemExit：HTTP 层必须转成 409，而不是把连接掐断
         code, j = self._req("/api/messages?chat=filehelper")
@@ -262,7 +293,9 @@ class FakeAgentCase(unittest.TestCase):
                     req = _j.loads(buf.split(b"\n")[0] or b"{}")
                     op = req.get("op")
                     data = {"pid": 4242, "version": "4.2.0", "object_ready": True,
-                            "via": "slot", "chars": len(req.get("text") or "")}
+                            "core_ok": True, "via": req.get("via") or "slot",
+                            "req_wxid": req.get("wxid"),
+                            "chars": len(req.get("text") or "")}
                     conn.sendall((_j.dumps({"id": req.get("id"), "ok": True,
                                             "code": 0, "data": data}) + "\n").encode())
 
@@ -306,13 +339,23 @@ class FakeAgentCase(unittest.TestCase):
         self.assertEqual(j["agent"]["pid"], 4242)
 
     def test_send_goes_through_agent_and_reports_receipt(self):
-        code, j = self._req("/api/send", {"chat": "文件传输助手", "text": "hello"})
+        code, j = self._req("/api/send", {"chat": "filehelper", "text": "hello"})
         self.assertEqual(code, 200)
         self.assertTrue(j["ok"])
-        self.assertEqual(j["via"], "slot")
+        self.assertEqual(j["via"], "core")
+        self.assertEqual(j["req_wxid"], "filehelper")
         self.assertEqual(j["chars"], 5)
         self.assertIn("receipt", j)          # 没密钥 → None，但字段必须在
         self.assertIsNone(j["receipt"])
+
+    def test_send_core_via_passes_wxid_and_resolve_works(self):
+        code, j = self._req("/api/resolve")
+        self.assertEqual(code, 200)
+        self.assertTrue(j["ok"])
+        self.assertTrue(j["core_ok"])
+        code2, j2 = self._req("/api/send", {"chat": "filehelper", "text": "ping", "via": "slot"})
+        self.assertEqual(code2, 200)
+        self.assertEqual(j2["via"], "slot")
 
     def test_dry_send_skips_receipt(self):
         code, j = self._req("/api/send", {"chat": "x", "text": "y", "dry": True})
@@ -328,8 +371,10 @@ class FakeAgentCase(unittest.TestCase):
         d3 = A.capture()
         self.assertEqual(d3["pid"], 4242)
         d4 = A.send("文件传输助手", "hi", switch_chat=True)
-        self.assertEqual(d4["via"], "slot")
+        self.assertEqual(d4["via"], "core")
         self.assertEqual(d4["chars"], 2)
+        d5 = A.send("文件传输助手", "hi", switch_chat=True, via="slot")
+        self.assertEqual(d5["via"], "slot")
 
 
 if __name__ == "__main__":

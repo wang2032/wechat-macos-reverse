@@ -29,6 +29,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#ifndef WXAGENT_CLI
+#include <memory>
+#include <string>
+#endif
 
 // ═══════════════════════════ 地址空间 ═══════════════════════════
 // 统一坐标：live 模式 = 运行时地址（段 va 已加 slide）；static 模式 = 文件 vmaddr。
@@ -43,6 +47,10 @@ static char     g_build[32];
 static vm_map_t g_task;
 static uint8_t *g_file;                 // static: 整文件
 static uint64_t g_filelen;
+static uint32_t g_fs_off;
+static uint32_t g_fs_size;
+static uint64_t *g_fn_starts;
+static int       g_fn_count;
 
 struct Snap { Seg *seg; uint8_t *buf; };
 static Snap g_snap[10];
@@ -127,7 +135,11 @@ static void parse_macho(const uint8_t *base, bool from_file) {
     for (uint32_t i = 0; i < mh->ncmds && i < 8192; i++) {
         const struct load_command *lc = (const struct load_command *)p;
         if (lc->cmdsize < 8) break;
-        if (lc->cmd == LC_SEGMENT_64 && g_nseg < 46) {
+        if (lc->cmd == 0x26 /* LC_FUNCTION_STARTS */) {
+            const struct linkedit_data_command *fs = (const struct linkedit_data_command *)p;
+            g_fs_off = fs->dataoff;
+            g_fs_size = fs->datasize;
+        } else if (lc->cmd == LC_SEGMENT_64 && g_nseg < 46) {
             const struct segment_command_64 *sc = (const struct segment_command_64 *)p;
             Seg &s = g_seg[g_nseg];
             snprintf(s.name, sizeof s.name, "%.23s", sc->segname);
@@ -137,7 +149,8 @@ static void parse_macho(const uint8_t *base, bool from_file) {
                 const struct section_64 *t =
                     (const struct section_64 *)((const uint8_t *)sc + sizeof(struct segment_command_64)
                                                 + j * sizeof(struct section_64));
-                if (!strcmp(t->sectname, "__text") || !strcmp(t->sectname, "__const")) {
+                if (!strcmp(t->sectname, "__text") || !strcmp(t->sectname, "__const")
+                    || !strcmp(t->sectname, "__cstring")) {
                     Seg &x = g_seg[g_nseg++];
                     snprintf(x.name, sizeof x.name, "%.23s", t->sectname);
                     x.va = t->addr; x.size = t->size; x.off = t->offset;
@@ -991,17 +1004,320 @@ static SendChainInfo resolve_send_chain(void) {
     return info;
 }
 
+struct CoreSendInfo {
+    uint64_t co_send_str;
+    uint64_t co_send_text;
+    uint64_t send_text;
+    uint64_t send_text_closure;
+    uint64_t get_account_ctx;
+    uint64_t get_service_hub;
+    uint64_t get_send_msg_svc;
+    bool ok;
+    char err[128];
+};
+
+static void load_func_starts(void) {
+    static bool tried = false;
+    if (tried) return;
+    tried = true;
+    Seg *tseg = seg_of("__TEXT");
+    if (!tseg || !g_fs_off || !g_fs_size) return;
+    const uint8_t *fs_ptr = NULL;
+    uint8_t *owned = NULL;
+    if (!g_live && g_file) {
+        if ((uint64_t)g_fs_off + g_fs_size <= g_filelen) fs_ptr = g_file + g_fs_off;
+    } else if (g_live) {
+        Seg *le = seg_of("__LINKEDIT");
+        if (le && g_fs_off >= le->off && (g_fs_off - le->off) + g_fs_size <= le->size) {
+            owned = (uint8_t *)malloc(g_fs_size);
+            if (owned && raw_live_read(le->va + (g_fs_off - le->off), owned, g_fs_size)) {
+                fs_ptr = owned;
+            }
+        }
+    }
+    if (!fs_ptr) { if (owned) free(owned); return; }
+    int cap = 65536, cnt = 0;
+    uint64_t *arr = (uint64_t *)malloc((size_t)cap * sizeof(uint64_t));
+    if (!arr) { if (owned) free(owned); return; }
+    const uint8_t *p = fs_ptr, *end = fs_ptr + g_fs_size;
+    uint64_t cur = 0;
+    while (p < end) {
+        uint64_t val = 0;
+        int shift = 0;
+        while (p < end) {
+            uint8_t b = *p++;
+            val |= (uint64_t)(b & 0x7F) << shift;
+            if ((b & 0x80) == 0) break;
+            shift += 7;
+        }
+        if (val == 0) break;
+        cur += val;
+        if (cnt >= cap) {
+            cap *= 2;
+            uint64_t *n = (uint64_t *)realloc(arr, (size_t)cap * sizeof(uint64_t));
+            if (!n) break;
+            arr = n;
+        }
+        arr[cnt++] = tseg->va + cur;
+    }
+    g_fn_starts = arr;
+    g_fn_count = cnt;
+    if (owned) free(owned);
+}
+
+static uint64_t find_func_start(uint64_t va, const uint32_t *insns, uint64_t text_va) {
+    load_func_starts();
+    if (g_fn_count > 0 && g_fn_starts) {
+        int lo = 0, hi = g_fn_count;
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (g_fn_starts[mid] <= va) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo > 0) return g_fn_starts[lo - 1];
+    }
+    // Fallback：向前回溯 prologue
+    if (!insns || va < text_va) return 0;
+    size_t idx = (size_t)((va - text_va) / 4);
+    size_t lo = (idx > 4096) ? (idx - 4096) : 0;
+    for (size_t k = idx; k > lo; k--) {
+        uint32_t ins = insns[k];
+        bool is_sub_sp = ((ins & 0xFF8003FF) == 0xD10003FF);
+        bool is_stp_pre = ((ins & 0xFFE003E0) == 0xA9A003E0 || (ins & 0xFFE003E0) == 0xA98003E0);
+        if (!is_sub_sp && !is_stp_pre) continue;
+        // 确认前一条是函数边界指令或紧接 1..6 条内有 add x29, sp, #imm
+        bool has_fp = false;
+        for (size_t j = 1; j <= 7 && k + j <= idx; j++) {
+            if ((insns[k + j] & 0xFF8003FF) == 0x910003FD) { has_fp = true; break; }
+        }
+        if (!has_fp) continue;
+        if (k == 0) return text_va;
+        uint32_t prev = insns[k - 1];
+        if (prev == 0xD65F03C0 || (prev & 0xFC000000) == 0x14000000 ||
+            (prev & 0xFFE0001F) == 0xD4200000 || prev == 0xD503201F) {
+            return text_va + (uint64_t)k * 4;
+        }
+    }
+    return 0;
+}
+
+static inline uint64_t fast_adrp_add(const uint32_t *insns, size_t k, size_t n_ins, uint64_t text_va) {
+    uint32_t i0 = insns[k];
+    if ((i0 & 0x9F000000) != 0x90000000) return 0;
+    int64_t immlo = (i0 >> 29) & 3, immhi = (i0 >> 5) & 0x7FFFF;
+    int64_t imm = (immhi << 2) | immlo;
+    if (imm & (1 << 20)) imm -= (1 << 21);
+    uint64_t page = ((text_va + (uint64_t)k * 4) & ~0xFFFULL) + ((uint64_t)imm << 12);
+    int rd_reg = (int)(i0 & 0x1F);
+    for (size_t j = 1; j <= 3 && k + j < n_ins; j++) {
+        uint32_t i1 = insns[k + j];
+        if ((i1 & 0xFFC00000) == 0x91000000 && (int)((i1 >> 5) & 0x1F) == rd_reg) {
+            uint64_t imm12 = (i1 >> 10) & 0xFFF;
+            if (i1 & (1u << 22)) imm12 <<= 12;
+            return page + imm12;
+        }
+    }
+    return 0;
+}
+
+static inline uint64_t fast_bl_target(const uint32_t *insns, size_t k, uint64_t text_va) {
+    uint32_t ins = insns[k];
+    if ((ins & 0xFC000000) != 0x94000000) return 0;
+    int32_t imm = (int32_t)(ins & 0x3FFFFFF);
+    if (imm & (1 << 25)) imm -= (1 << 26);
+    return (text_va + (uint64_t)k * 4) + (int64_t)imm * 4;
+}
+
+static CoreSendInfo resolve_core_chain(void) {
+    static CoreSendInfo cached = {};
+    static bool done = false;
+    if (done) return cached;
+    done = true;
+
+    CoreSendInfo &info = cached;
+    Seg *tx = NULL;
+    for (int i = 0; i < g_nseg; i++) if (g_seg[i].is_text) { tx = &g_seg[i]; break; }
+    Seg *cs = seg_of("__cstring");
+    if (!cs) cs = seg_of("__TEXT");
+    if (!tx || !cs) {
+        snprintf(info.err, sizeof info.err, "missing __text or __cstring");
+        return info;
+    }
+    const uint8_t *cs_ptr = g_live ? (const uint8_t *)(uintptr_t)cs->va : (g_file + cs->off);
+    uint64_t cs_len = g_live ? cs->size : clamp_size(cs->off, cs->size);
+    const char *needle = "CoSendTextMessage";
+    size_t nlen = strlen(needle);
+    for (uint64_t off = 0; off + nlen + 1 <= cs_len; off++) {
+        if (cs_ptr[off] == 'C' && (off == 0 || cs_ptr[off - 1] == 0) &&
+            memcmp(cs_ptr + off, needle, nlen + 1) == 0) {
+            info.co_send_str = cs->va + off;
+            break;
+        }
+    }
+    if (!info.co_send_str) {
+        snprintf(info.err, sizeof info.err, "CoSendTextMessage string not found");
+        return info;
+    }
+
+    const uint32_t *insns = (const uint32_t *)(g_live ? (const void *)(uintptr_t)tx->va : (const void *)(g_file + tx->off));
+    uint64_t tx_bytes = g_live ? tx->size : clamp_size(tx->off, tx->size);
+    size_t n_ins = (size_t)(tx_bytes / 4);
+
+    // 1) CoSendTextMessage：引用 "CoSendTextMessage" 的函数
+    for (size_t k = 0; k < n_ins; k++) {
+        if (fast_adrp_add(insns, k, n_ins, tx->va) == info.co_send_str) {
+            uint64_t fn = find_func_start(tx->va + (uint64_t)k * 4, insns, tx->va);
+            if (fn) { info.co_send_text = fn; break; }
+        }
+    }
+    if (!info.co_send_text) {
+        snprintf(info.err, sizeof info.err, "CoSendTextMessage xref not found");
+        return info;
+    }
+
+    // 2) SendText：调用 CoSendTextMessage 且自身被 SendTextAsync closure 调用（前含 GetAccountCtx/GetServiceHub/GetSendMsgService 三连 BL）
+    uint64_t co_callers[16] = {0};
+    int n_co = 0;
+    for (size_t k = 0; k < n_ins && n_co < 16; k++) {
+        if (fast_bl_target(insns, k, tx->va) == info.co_send_text) {
+            uint64_t fn = find_func_start(tx->va + (uint64_t)k * 4, insns, tx->va);
+            if (!fn) continue;
+            bool dup = false;
+            for (int j = 0; j < n_co; j++) if (co_callers[j] == fn) { dup = true; break; }
+            if (!dup) co_callers[n_co++] = fn;
+        }
+    }
+
+    for (size_t k = 0; k < n_ins && !info.ok; k++) {
+        uint64_t tgt = fast_bl_target(insns, k, tx->va);
+        if (!tgt) continue;
+        bool hit = false;
+        for (int j = 0; j < n_co; j++) if (co_callers[j] == tgt) { hit = true; break; }
+        if (!hit) continue;
+        uint64_t c_bl_va = tx->va + (uint64_t)k * 4;
+        uint64_t c_fn = find_func_start(c_bl_va, insns, tx->va);
+        if (!c_fn || c_bl_va <= c_fn || (c_bl_va - c_fn) > 0x100) continue;
+        size_t s_idx = (size_t)((c_fn - tx->va) / 4);
+        uint64_t bls[12] = {0};
+        int nb = 0;
+        for (size_t m = s_idx; m < k && nb < 12; m++) {
+            uint64_t b = fast_bl_target(insns, m, tx->va);
+            if (b && in_text(b)) bls[nb++] = b;
+        }
+        if (nb >= 3) {
+            info.send_text = tgt;
+            info.send_text_closure = c_fn;
+            info.get_account_ctx = bls[nb - 3];
+            info.get_service_hub = bls[nb - 2];
+            info.get_send_msg_svc = bls[nb - 1];
+            info.ok = true;
+        }
+    }
+    if (!info.ok && n_co > 0) {
+        // 至少记下第一个候选 SendText，便于诊断
+        info.send_text = co_callers[0];
+        snprintf(info.err, sizeof info.err, "SendTextAsync closure chain not matched");
+    } else if (!info.ok) {
+        snprintf(info.err, sizeof info.err, "no callers of CoSendTextMessage");
+    }
+    return info;
+}
+
+#ifndef WXAGENT_CLI
+static bool on_main(void (^blk)(void));
+// CoSendTextMessage 的第 5 个参数（32 字节引用/回复结构）：无引用时 refer_flag = -1、quote_str 为空
+struct CoQuoteReq {
+    int32_t refer_flag;
+    uint32_t _pad;
+    std::string quote_str;
+};
+static_assert(sizeof(CoQuoteReq) == 32, "CoQuoteReq size must match 0x20");
+
+using GetAccountCtxFn = std::shared_ptr<void>(*)(void);
+using GetServiceHubFn = std::shared_ptr<void>(*)(void *);
+using GetSendMsgSvcFn = std::shared_ptr<void>(*)(void *);
+using CoSendTextMsgFn = int64_t (*)(void *, const std::string *, const std::string *,
+                                    const std::string *, const CoQuoteReq *,
+                                    const std::string *);
+static uint64_t g_core_seq = 0;
+
+struct CoreHandlesDiag {
+    uint64_t account_ctx;
+    uint64_t service_hub;
+    uint64_t send_msg_svc;
+    int64_t local_id;
+    bool ok;
+    char err[128];
+};
+
+static CoreHandlesDiag core_probe_or_send(const CoreSendInfo &ci, const char *wxid,
+                                          const char *text, bool do_send) {
+    CoreHandlesDiag out = {};
+    if (!ci.ok || !ci.get_account_ctx || !ci.get_service_hub ||
+        !ci.get_send_msg_svc || (do_send && !ci.co_send_text)) {
+        snprintf(out.err, sizeof out.err, "%s", ci.err[0] ? ci.err : "core chain unresolved");
+        return out;
+    }
+    __block CoreHandlesDiag r = {};
+    bool ran = on_main(^{
+        auto get_ctx = (GetAccountCtxFn)(uintptr_t)ci.get_account_ctx;
+        auto get_hub = (GetServiceHubFn)(uintptr_t)ci.get_service_hub;
+        auto get_svc = (GetSendMsgSvcFn)(uintptr_t)ci.get_send_msg_svc;
+        std::shared_ptr<void> acc = get_ctx();
+        r.account_ctx = (uint64_t)(uintptr_t)acc.get();
+        if (!acc) { snprintf(r.err, sizeof r.err, "AccountContext is null (not logged in?)"); return; }
+        std::shared_ptr<void> hub = get_hub(acc.get());
+        r.service_hub = (uint64_t)(uintptr_t)hub.get();
+        if (!hub) { snprintf(r.err, sizeof r.err, "ServiceHub is null"); return; }
+        std::shared_ptr<void> svc = get_svc(hub.get());
+        r.send_msg_svc = (uint64_t)(uintptr_t)svc.get();
+        if (!svc) { snprintf(r.err, sizeof r.err, "SendMsgService is null"); return; }
+        if (!do_send) { r.ok = true; return; }
+        if (!wxid || !wxid[0]) { snprintf(r.err, sizeof r.err, "empty wxid"); return; }
+        auto cosend_fn = (CoSendTextMsgFn)(uintptr_t)ci.co_send_text;
+        std::string to_str(wxid);
+        std::string msg_str(text ?: "");
+        std::string seq_str = std::to_string(++g_core_seq);
+        CoQuoteReq quote = {-1, 0, {}};
+        std::string ext_str;
+        r.local_id = cosend_fn(svc.get(), &to_str, &msg_str, &seq_str, &quote, &ext_str);
+        r.ok = (r.local_id > 0);
+        if (!r.ok) snprintf(r.err, sizeof r.err, "CoSendTextMessage returned %lld (unknown wxid?)", (long long)r.local_id);
+    });
+    if (!ran) {
+        snprintf(out.err, sizeof out.err, "main queue timeout");
+        return out;
+    }
+    return r;
+}
+#endif
+
+static bool looks_like_wxid(const char *s) {
+    if (!s || !s[0]) return false;
+    if (!strcmp(s, "filehelper")) return true;
+    if (strstr(s, "@chatroom") != NULL) return true;
+    if (!strncmp(s, "wxid_", 5) || !strncmp(s, "gh_", 3)) return true;
+    for (const char *p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c >= 0x80 || c == ' ') return false;
+    }
+    return false;
+}
+
 static bool locate(bool force) {
     if (!force && g_view && g_input) return true;
     uint64_t v = 0;
     if (g_hook_view && rd64(rd64(g_hook_view + 8) + 8) == g_hook_view) {
         v = g_hook_view;
     } else {
-        QtClass c = find_class("mmui::ChatInputView");
-        if (!c.ok) { snprintf(g_last_err, sizeof g_last_err, "metaobject/vtable not found"); return false; }
-        v = find_instance(c.vtable, "mmui::ChatInputView");
+        const char *view_cls[] = {"mmui::ChatInputView", "mmui::RedesignChatInputView", NULL};
+        for (int i = 0; view_cls[i] && !v; i++) {
+            QtClass c = find_class(view_cls[i]);
+            if (!c.ok) continue;
+            v = find_instance(c.vtable, view_cls[i]);
+        }
+        if (!v) { snprintf(g_last_err, sizeof g_last_err, "view metaobject/instance not found"); return false; }
     }
-    if (!v) { snprintf(g_last_err, sizeof g_last_err, "instance not found"); return false; }
     g_view = v;
     g_input_class[0] = 0;
     uint64_t inp = find_child(v, "QTextEdit", 4, g_input_class, sizeof g_input_class);
@@ -1304,18 +1620,29 @@ static bool on_main(void (^blk)(void)) {
 
 // ═══════════════════════════ 操作分发 ═══════════════════════════
 static int op_status(char *data, int n) {
-    __block int ready = 0;
     SendChainInfo sc = resolve_send_chain();
-    on_main(^{
-        ready = locate(false) ? 1 : 0;
-        snprintf(g_cls_out, sizeof g_cls_out, "%s", g_input_class);
-    });
+    CoreSendInfo cc = resolve_core_chain();
+#ifndef WXAGENT_CLI
+    CoreHandlesDiag ch = cc.ok ? core_probe_or_send(cc, NULL, NULL, false) : CoreHandlesDiag{};
+#endif
+    // 默认仅检查核心非 UI 通路状态；不再主动触发 UI 树扫描（UI 方案保留供 via=slot 显式调用）
+    int ready = (g_view && g_input) ? 1 : 0;
+    snprintf(g_cls_out, sizeof g_cls_out, "%s", g_input_class);
     return snprintf(data, n,
-        "{\"metaobject\":%llu,\"vtable\":%llu,\"qt_static_metacall\":%llu,"
+        "{\"core_ok\":%s,\"core_live\":%s,\"send_msg_svc\":%llu,"
+        "\"send_text\":%llu,\"co_send_text\":%llu,"
+        "\"metaobject\":%llu,\"vtable\":%llu,\"qt_static_metacall\":%llu,"
         "\"send_impl\":%llu,\"send_builder\":%llu,\"send_id\":%d,"
         "\"view\":%llu,\"input\":%llu,\"hooked\":%s,"
         "\"object_ready\":%s,\"input_class\":\"%s\",\"active\":%s,\"windows\":%lu,"
         "\"err\":\"%s\"}",
+        cc.ok ? "true" : "false",
+#ifndef WXAGENT_CLI
+        ch.ok ? "true" : "false", (unsigned long long)ch.send_msg_svc,
+#else
+        "false", 0ULL,
+#endif
+        (unsigned long long)cc.send_text, (unsigned long long)cc.co_send_text,
         (unsigned long long)sc.metaobj, (unsigned long long)sc.vtable,
         (unsigned long long)sc.qt_static_metacall,
         (unsigned long long)sc.send_impl, (unsigned long long)sc.send_builder, sc.send_id,
@@ -1330,34 +1657,39 @@ struct StrBox { char s[256]; };
 
 static int op_resolve(char *data, int n) {
     SendChainInfo sc = resolve_send_chain();
-    __block int ready = 0;
-    __block uint64_t state200 = 0;
-    __block StrBox state_cls = {};
-    on_main(^{
-        ready = locate(false) ? 1 : 0;
-        snprintf(g_cls_out, sizeof g_cls_out, "%s", g_input_class);
-        if (g_view) {
-            state200 = rd64(g_view + 0x200);
-            if (state200) {
-                uint64_t svt = rd64(state200);
-                if (svt && in_rodata(svt)) vt_lookup(svt, state_cls.s, sizeof state_cls.s);
-            }
-        }
-    });
+    CoreSendInfo cc = resolve_core_chain();
+#ifndef WXAGENT_CLI
+    CoreHandlesDiag ch = cc.ok ? core_probe_or_send(cc, NULL, NULL, false) : CoreHandlesDiag{};
+#endif
+    int ready = (g_view && g_input) ? 1 : 0;
+    snprintf(g_cls_out, sizeof g_cls_out, "%s", g_input_class);
     return snprintf(data, n,
         "{\"ok\":%s,\"slide\":\"0x%llx\",\"build\":\"%s\","
+        "\"core_ok\":%s,\"co_send_text\":\"0x%llx\",\"send_text\":\"0x%llx\","
+        "\"get_account_ctx\":\"0x%llx\",\"get_service_hub\":\"0x%llx\",\"get_send_msg_svc\":\"0x%llx\","
+#ifndef WXAGENT_CLI
+        "\"core_live\":%s,\"account_ctx\":\"0x%llx\",\"service_hub\":\"0x%llx\",\"send_msg_svc\":\"0x%llx\",\"core_err\":\"%s\","
+#endif
         "\"metaobject\":\"0x%llx\",\"vtable\":\"0x%llx\",\"qt_metacall\":\"0x%llx\","
         "\"qt_static_metacall\":\"0x%llx\",\"send_id\":%d,"
         "\"send_case\":\"0x%llx\",\"send_impl\":\"0x%llx\",\"send_builder\":\"0x%llx\","
-        "\"object_ready\":%s,\"view\":\"0x%llx\",\"input\":\"0x%llx\","
-        "\"input_class\":\"%s\",\"state_200\":\"0x%llx\",\"state_cls\":\"%s\"}",
-        sc.ok ? "true" : "false", (unsigned long long)g_slide, g_build,
+        "\"object_ready\":%s,\"view\":\"0x%llx\",\"input\":\"0x%llx\",\"input_class\":\"%s\"}",
+        cc.ok ? "true" : "false", (unsigned long long)g_slide, g_build,
+        cc.ok ? "true" : "false",
+        (unsigned long long)cc.co_send_text, (unsigned long long)cc.send_text,
+        (unsigned long long)cc.get_account_ctx, (unsigned long long)cc.get_service_hub,
+        (unsigned long long)cc.get_send_msg_svc,
+#ifndef WXAGENT_CLI
+        ch.ok ? "true" : "false",
+        (unsigned long long)ch.account_ctx, (unsigned long long)ch.service_hub,
+        (unsigned long long)ch.send_msg_svc, ch.err,
+#endif
         (unsigned long long)sc.metaobj, (unsigned long long)sc.vtable,
         (unsigned long long)sc.qt_metacall, (unsigned long long)sc.qt_static_metacall,
         sc.send_id, (unsigned long long)sc.send_case,
         (unsigned long long)sc.send_impl, (unsigned long long)sc.send_builder,
         ready ? "true" : "false", (unsigned long long)g_view, (unsigned long long)g_input,
-        g_cls_out, (unsigned long long)state200, state_cls.s);
+        g_cls_out);
 }
 
 static int op_hook(char *data, int n, int *code) {
@@ -1414,10 +1746,12 @@ static void open_chat_by_search(NSString *to) {
 }
 
 static int op_send(const char *js, char *data, int n, int *code) {
-    char text[32768] = {0}, chat[512] = {0};
+    char text[32768] = {0}, chat[512] = {0}, wxid[512] = {0}, via[32] = "core";
     int action = 0, dry = 0, sw = 0;
     if (!jstr(js, "text", text, sizeof text) || !text[0]) { *code = 1; return snprintf(data, n, "{\"error\":\"empty text\"}"); }
     jstr(js, "chat", chat, sizeof chat);
+    jstr(js, "wxid", wxid, sizeof wxid);
+    jstr(js, "via", via, sizeof via);
     jint(js, "action", &action);
     if (jint(js, "dry", &dry) && dry) { }
     const char *dryp = json_find(js, "dry");
@@ -1427,47 +1761,104 @@ static int op_send(const char *js, char *data, int n, int *code) {
 
     NSString *body = [NSString stringWithUTF8String:text];
     NSString *to = chat[0] ? [NSString stringWithUTF8String:chat] : nil;
+    const char *core_to = wxid[0] ? wxid : chat;
+    bool need_ui = (!strcmp(via, "slot") || !strcmp(via, "key") || !strcmp(via, "auto"));
 
     if (dry) {
-        SendChainInfo sc = resolve_send_chain();
+        CoreSendInfo cc = resolve_core_chain();
+#ifndef WXAGENT_CLI
+        CoreHandlesDiag ch = cc.ok ? core_probe_or_send(cc, NULL, NULL, false) : CoreHandlesDiag{};
+#endif
+        SendChainInfo sc = need_ui ? resolve_send_chain() : SendChainInfo{};
         __block int ok = 0;
-        on_main(^{ ok = locate(true) ? 1 : 0; snprintf(g_cls_out, sizeof g_cls_out, "%s", g_input_class); });
-        *code = ok ? 0 : 2;
+        if (need_ui) {
+            on_main(^{ ok = locate(true) ? 1 : 0; snprintf(g_cls_out, sizeof g_cls_out, "%s", g_input_class); });
+        }
+#ifndef WXAGENT_CLI
+        *code = (ch.ok || (need_ui && ok)) ? 0 : 2;
         return snprintf(data, n,
-            "{\"via\":\"dry\",\"located\":%s,\"view\":\"0x%llx\",\"input\":\"0x%llx\","
+            "{\"via\":\"dry\",\"core_ok\":%s,\"core_live\":%s,"
+            "\"send_msg_svc\":\"0x%llx\",\"co_send_text\":\"0x%llx\",\"send_text\":\"0x%llx\","
+            "\"located\":%s,\"view\":\"0x%llx\",\"input\":\"0x%llx\","
             "\"input_class\":\"%s\",\"send_impl\":\"0x%llx\",\"send_id\":%d}",
-            ok ? "true" : "false", (unsigned long long)g_view, (unsigned long long)g_input,
+            cc.ok ? "true" : "false", ch.ok ? "true" : "false",
+            (unsigned long long)ch.send_msg_svc, (unsigned long long)cc.co_send_text,
+            (unsigned long long)cc.send_text,
+            ok ? "true" : "false",
+            (unsigned long long)g_view, (unsigned long long)g_input,
             g_cls_out, (unsigned long long)sc.send_impl, sc.send_id);
+#else
+        *code = (cc.ok || ok) ? 0 : 2;
+        return snprintf(data, n,
+            "{\"via\":\"dry\",\"core_ok\":%s,\"located\":%s,\"view\":\"0x%llx\",\"input\":\"0x%llx\","
+            "\"input_class\":\"%s\",\"send_impl\":\"0x%llx\",\"send_id\":%d}",
+            cc.ok ? "true" : "false", ok ? "true" : "false",
+            (unsigned long long)g_view, (unsigned long long)g_input,
+            g_cls_out, (unsigned long long)sc.send_impl, sc.send_id);
+#endif
     }
 
-    // 路线 A：进程内槽调用（支持 switch_chat 先用搜索切会话再走 Qt 槽，避免盲发到当前错误窗口）
-    __block int ok = 0, filled = 0, cleared = 0;
-    __block int32_t act = action;
-    __block uint64_t inp = 0, view = 0;
-    __block bool located = false;
-    on_main(^{
-        if (sw && to.length) open_chat_by_search(to);
-        located = locate(sw != 0);
-        if (located) {
-            inp = g_input; view = g_view;
-            snprintf(g_cls_out, sizeof g_cls_out, "%s", g_input_class);
-            filled = set_text(inp, body.UTF8String) ? 1 : 0;
-            if (filled) { usleep(120 * 1000); ok = trigger_send(view, act) ? 1 : 0; }
-            if (ok) { usleep(250 * 1000); cleared = -1; }  // -1 = 未校验，交给 Python 侧对 DB
+#ifndef WXAGENT_CLI
+    // 路线 K：非 UI 底层 Core SendText 直发（不需要切窗口 / 键盘焦点）
+    bool want_core = !strcmp(via, "core");
+    bool try_core = want_core || (!strcmp(via, "auto") && (wxid[0] || looks_like_wxid(chat)));
+    char core_err[128] = {0};
+    if (try_core) {
+        CoreSendInfo cc = resolve_core_chain();
+        CoreHandlesDiag ch = core_probe_or_send(cc, core_to, text, true);
+        if (ch.ok) {
+            *code = 0;
+            char esc_to[256] = {0};
+            jesc(core_to ?: "", esc_to, sizeof esc_to);
+            return snprintf(data, n,
+                "{\"via\":\"core\",\"local_id\":%lld,\"wxid\":\"%s\",\"send_msg_svc\":\"0x%llx\"}",
+                (long long)ch.local_id, esc_to, (unsigned long long)ch.send_msg_svc);
         }
-    });
+        snprintf(core_err, sizeof core_err, "%s", ch.err);
+        if (want_core) {
+            *code = 4;
+            char esc_e[256] = {0};
+            jesc(core_err, esc_e, sizeof esc_e);
+            return snprintf(data, n, "{\"via\":\"core\",\"error\":\"%s\",\"local_id\":%lld}",
+                            esc_e, (long long)ch.local_id);
+        }
+    }
+#endif
 
-    if (ok) {
-        *code = 0;
-        return snprintf(data, n,
-            "{\"via\":\"slot\",\"chars\":%d,\"input_class\":\"%s\",\"view\":\"0x%llx\",\"cleared\":%s}",
-            (int)body.length, g_cls_out, (unsigned long long)view, cleared ? "true" : "false");
+    // 路线 A：进程内槽调用（支持 switch_chat 先用搜索切会话再走 Qt 槽）
+    if (strcmp(via, "key") != 0) {
+        __block int ok = 0, filled = 0, cleared = 0;
+        __block int32_t act = action;
+        __block uint64_t inp = 0, view = 0;
+        __block bool located = false;
+        on_main(^{
+            if (sw && to.length) open_chat_by_search(to);
+            located = locate(sw != 0);
+            if (located) {
+                inp = g_input; view = g_view;
+                snprintf(g_cls_out, sizeof g_cls_out, "%s", g_input_class);
+                filled = set_text(inp, body.UTF8String) ? 1 : 0;
+                if (filled) { usleep(120 * 1000); ok = trigger_send(view, act) ? 1 : 0; }
+                if (ok) { usleep(250 * 1000); cleared = -1; }
+            }
+        });
+
+        if (ok) {
+            *code = 0;
+            return snprintf(data, n,
+                "{\"via\":\"slot\",\"chars\":%d,\"input_class\":\"%s\",\"view\":\"0x%llx\",\"cleared\":%s}",
+                (int)body.length, g_cls_out, (unsigned long long)view, cleared ? "true" : "false");
+        }
+        if (!strcmp(via, "slot") || !to) {
+            *code = located ? 4 : 2;
+            return snprintf(data, n, "{\"via\":\"slot\",\"error\":\"%s\"}", g_last_err);
+        }
     }
 
     // 路线 B：键盘（需要 chat）
     if (!to) {
-        *code = located ? 4 : 2;
-        return snprintf(data, n, "{\"via\":\"slot\",\"error\":\"%s\"}", g_last_err);
+        *code = 2;
+        return snprintf(data, n, "{\"via\":\"key\",\"error\":\"missing chat\"}");
     }
     __block NSString *res = nil;
     on_main(^{ res = keyboard_send(to, body); });
@@ -2940,11 +3331,10 @@ int main(int argc, char **argv) {
             if (!strcmp(sg.name, "__TEXT") || !strcmp(sg.name, "__text") || !strcmp(sg.name, "__LINKEDIT")) continue;
             for (uint64_t va = sg.va; va + 0x70 <= sg.va + sg.size; va += 8) {
                 if (rd64(va) != 0) continue;                 // offset-to-top
-                uint64_t ti = rd64(va + 8);                  // typeinfo：必须指向 __TEXT
-                if (!ti || !in_text(ti)) continue;
-                for (int i = 2; i <= 6; i++) {
+                if (!in_text(rd64(va + 8)) && !in_text(rd64(va + 16)) && !in_text(rd64(va + 24))) continue;
+                for (int i = 1; i <= 8; i++) {
                     uint64_t fn = rd64(va + (uint64_t)i * 8);
-                    if (!fn || !in_img(fn)) continue;
+                    if (!fn || !in_text(fn)) continue;
                     if (decode_adrp(fn) == mo) {
                         printf("%s\tmo=0x%llx\tvt=0x%llx\tmo_idx=%d\tmeta_fn=0x%llx\n",
                                argv[3], (unsigned long long)mo, (unsigned long long)va, i,
@@ -3023,6 +3413,27 @@ int main(int argc, char **argv) {
                (unsigned long long)sc.qt_static_metacall, sc.send_id,
                (unsigned long long)sc.send_case, (unsigned long long)sc.send_impl,
                (unsigned long long)sc.send_builder);
+    }
+    {
+        QtClass rc = find_class("mmui::RedesignChatInputView");
+        if (rc.ok) {
+            int rid = find_method(rc.metaobj, "Send");
+            printf("[ OK ] mmui::RedesignChatInputView  mo=0x%llx vt=0x%llx Send_id=%d\n",
+                   (unsigned long long)rc.metaobj, (unsigned long long)rc.vtable, rid);
+        }
+        CoreSendInfo cc = resolve_core_chain();
+        if (cc.ok) {
+            printf("[ OK ] CoreSendChain (Route K)\n");
+            printf("       CoSendTextMessage=0x%llx SendText=0x%llx closure=0x%llx\n",
+                   (unsigned long long)cc.co_send_text, (unsigned long long)cc.send_text,
+                   (unsigned long long)cc.send_text_closure);
+            printf("       GetAccountCtx=0x%llx GetServiceHub=0x%llx GetSendMsgService=0x%llx\n",
+                   (unsigned long long)cc.get_account_ctx, (unsigned long long)cc.get_service_hub,
+                   (unsigned long long)cc.get_send_msg_svc);
+        } else {
+            printf("[WARN] CoreSendChain: %s (co_send_text=0x%llx send_text=0x%llx)\n",
+                   cc.err, (unsigned long long)cc.co_send_text, (unsigned long long)cc.send_text);
+        }
     }
     (void)bad;
     return bad;

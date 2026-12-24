@@ -87,6 +87,23 @@ def _resolve(chat: str) -> str:
     return core.resolve(chat)
 
 
+def _resolve_wxid_safe(chat: str) -> str:
+    """尽量把备注/群名转成 wxid；没配 DB 密钥时不抛异常，原样返回。"""
+    s = (chat or "").strip()
+    if not s:
+        return ""
+    if s == "filehelper" or s.endswith("@chatroom") or s.startswith(("wxid_", "gh_")):
+        return s
+    try:
+        from . import core
+        r = core.resolve(s)
+        if r and r != s:
+            return r
+    except (Exception, SystemExit):
+        pass
+    return ""
+
+
 def _search(q: str, chat: str = "", days: float = 30, limit: int = 50):
     """复用 wxr web 的搜索（按会话分表 LIKE，带时间窗避免全库扫）。"""
     from .web.server import _search as impl
@@ -206,6 +223,10 @@ class H(BaseHTTPRequestHandler):
                                "sock": str(A.sock_path()), "ts": int(time.time())})
         if path == "/api/status":
             d, err = _agent("status", 25.0)
+            return self._json({"ok": True, **d} if d else {"ok": False, **err},
+                              200 if d else _http_code(err["code"]))
+        if path == "/api/resolve":
+            d, err = _agent("resolve", 20.0)
             return self._json({"ok": True, **d} if d else {"ok": False, **err},
                               200 if d else _http_code(err["code"]))
         if path == "/api/tree":
@@ -407,11 +428,18 @@ class H(BaseHTTPRequestHandler):
             params = {}
             if op == "send":
                 chat, text = (b.get("chat") or "").strip(), b.get("text") or ""
-                if not chat or not text:
-                    return self._json({"ok": False, "error": "缺 chat 或 text"}, 400)
-                params = {"chat": chat, "text": text,
+                wxid = (b.get("wxid") or "").strip()
+                via = (b.get("via") or "core").strip()
+                if via not in ("core", "auto", "slot", "key"):
+                    return self._json({"ok": False, "error": f"不支持的 via: {via}"}, 400)
+                if not (chat or wxid) or not text:
+                    return self._json({"ok": False, "error": "缺 chat/wxid 或 text"}, 400)
+                if not wxid and chat:
+                    wxid = _resolve_wxid_safe(chat)
+                params = {"chat": chat or wxid, "text": text,
                           "dry": bool(b.get("dry")), "action": int(b.get("action", 0)),
-                          "switch_chat": bool(b.get("switch_chat", True))}
+                          "switch_chat": bool(b.get("switch_chat", via != "core")),
+                          "via": via, "wxid": wxid or None}
             d, err = _agent(op, 40.0 if op == "send" else 5.0, **params)
             if d is None:
                 return self._json({"ok": False, **err, "sock": str(A.sock_path())},
