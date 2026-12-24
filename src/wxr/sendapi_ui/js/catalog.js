@@ -128,6 +128,19 @@ export const API_GROUPS = [
         query: [{ name: "install", default: "1", hint: "设为 1 时顺便检查并挂载 newsync Hook" }],
       },
       {
+        id: "sync-recent",
+        method: "GET",
+        path: "/api/sync/recent",
+        title: "非阻塞拉取最近实时消息",
+        proto: "newsync RingBuffer",
+        keyless: true,
+        desc: "从 wxagent 内存环形队列（512 槽）非阻塞读取 since 之后的最新明文消息（MCP 工具专用）。",
+        query: [
+          { name: "since", default: "0", hint: "起始 seq（0 表示从队列最早可见开始）" },
+          { name: "limit", default: "30", hint: "最多返回条数 (1-100)" },
+        ],
+      },
+      {
         id: "sync-hook",
         method: "POST",
         path: "/api/sync/hook",

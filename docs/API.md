@@ -118,8 +118,9 @@
 | 系统 | `POST` | `/api/ping` | Agent Socket 探活 | 免密钥 | [§2.3](#23-get-apistatus--get-apitree--get-apilog--post-apiping) |
 | 实时推送 | `GET` | `/api/events` | `newsync` (`138`) SSE 流 / DB 轮询 | `sync`/`auto` 免密钥 | [§3.2](#32-get-apieventssse-实时消息流) |
 | 实时推送 | `GET`/`POST`/`DELETE` | `/api/webhook` | `newsync` (`138`) → 异步 HTTP POST | 免密钥 | [§3.3](#33-get--post--delete-apiwebhookwebhook-配置管理) |
-| 实时推送 | `GET` | `/api/sync/status` | 实时总线 `_SYNC_HUB` 与 `sync_hook` 状态 | 免密钥 | [§3.5](#35-get-apisyncstatus--post-apisynchook) |
-| 实时推送 | `POST` | `/api/sync/hook` | 启用/停用进程内 `newsync` Hook | 免密钥 | [§3.5](#35-get-apisyncstatus--post-apisynchook) |
+| 实时推送 | `GET` | `/api/sync/status` | 实时总线 `_SYNC_HUB` 与 `sync_hook` 状态 | 免密钥 | [§3.5](#35-get-apisyncstatus--post-apisynchook--get-apisyncrecent) |
+| 实时推送 | `GET` | `/api/sync/recent` | 非阻塞拉取 `newsync` 内存队列最近消息 | 免密钥 | [§3.5](#35-get-apisyncstatus--post-apisynchook--get-apisyncrecent) |
+| 实时推送 | `POST` | `/api/sync/hook` | 启用/停用进程内 `newsync` Hook | 免密钥 | [§3.5](#35-get-apisyncstatus--post-apisynchook--get-apisyncrecent) |
 | 消息互动 | `POST` | `/api/send` | `CoSendTextMessage` / `newsendmsg` (`522`) / UI | 免密钥 | [§4.1](#41-post-apisend发送文本消息) |
 | 消息互动 | `POST` | `/api/revoke` | `batchrevokemsg` (`24609`) / `revokemsg` (`594`) | 免密钥 | [§4.2](#42-post-apirevoke撤回消息) |
 | 消息互动 | `POST` | `/api/pat` | `sendpat` (`849`) | 免密钥 | [§4.3](#43-post-apipat拍一拍) |
@@ -354,9 +355,12 @@ curl -N "http://127.0.0.1:8779/api/events?mode=sync&chat=123456@chatroom"
   }
   ```
 
-### 3.5 `GET /api/sync/status` · `POST /api/sync/hook`
+### 3.5 `GET /api/sync/status` · `POST /api/sync/hook` · `GET /api/sync/recent`
 - **`GET /api/sync/status`**：查看实时同步总线状态。可选加 `?install=1`，会额外调一次 `agent sync_hook(enable=1)` 并将底层 Hook 状态放在 `agent` 字段一并返回。
+- **`GET /api/sync/recent`**：非阻塞读取 `wxagent` 内存 512 槽环形队列中 `seq > since`（默认 `since=0`、`limit=30`）的最新标准化消息事件，适合无 Webhook 的轮询或 MCP 客户端使用。
 - **`POST /api/sync/hook`**：JSON Body `{"enable": true}`（或 `false`）手动安装/开启或暂停 `newsync` 拦截。启用时会同时确保 `_SYNC_HUB` 后台线程启动。
+
+> **MCP 封装入口**：[src/wxr/mcp.py](../src/wxr/mcp.py) 提供了基于 `:8779` 的解耦 MCP Server（`./wxr mcp` 支持 `stdio` 与 `--http :8780` 两种传输模式，`--profile` 与 `--allow-chats` 权限控制，`./wxr mcp --print-config` 可直接生成客户端配置）。
 
 ---
 

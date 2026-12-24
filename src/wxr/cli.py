@@ -18,6 +18,7 @@
     wxr persona       语言画像（统计 + prompt）
     wxr serve         静态页 + 搜索服务（:8765）
     wxr sendapi       收发服务 + 控制台（:8779）
+    wxr mcp           WeChat MCP Server（stdio / :8780，桥接 :8779）
 
     wxr agent <op>    进程内 agent：ping / status / locate / resolve / hook / capture / tree / log
     wxr send --chat <名字> --text <正文>   发消息（走 agent，进程内槽调用）
@@ -46,6 +47,7 @@ DELEGATES = {
     "skill": "wxr.make_skill",
     "web": "wxr.web.server",
     "sendapi": "wxr.sendapi",
+    "mcp": "wxr.mcp",
     "serve": "wxr.pipeline.serve",
 }
 
@@ -269,6 +271,7 @@ def build_parser() -> argparse.ArgumentParser:
                         ("skill", "生成回复风格 skill"),
                         ("web", "本地助手服务 :8777"),
                         ("sendapi", "收发服务 :8779（发消息 / 订阅新消息）"),
+                        ("mcp", "WeChat MCP Server（stdio / :8780）"),
                         ("serve", "静态页搜索服务 :8765")]:
         sub.add_parser(name, help=help_, add_help=False)
     return p

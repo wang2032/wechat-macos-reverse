@@ -909,6 +909,23 @@ class H(BaseHTTPRequestHandler):
             if d is not None:
                 out["agent"] = d
             return self._json(out)
+        if path == "/api/sync/recent":
+            since = max(0, int(qs.get("since") or 0))
+            limit = max(1, min(100, int(qs.get("limit") or 30)))
+            d, err = _agent("sync_poll", 10.0, since=since, timeout_ms=0, limit=limit)
+            if err:
+                return self._json({"ok": False, **err}, _http_code(err["code"]))
+            if not _SYNC_HUB._self_wxid:
+                _SYNC_HUB._resolve_self_wxid()
+            events = [_SYNC_HUB._normalize_event(raw) for raw in (d.get("events") or [])]
+            return self._json({
+                "ok": True,
+                "hooked": bool(d.get("hooked")),
+                "enabled": bool(d.get("enabled")),
+                "seq": int(d.get("seq") or 0),
+                "count": len(events),
+                "events": events,
+            })
         return self._json({"ok": False, "error": "无此接口"}, 404)
 
     def do_DELETE(self):

@@ -7,6 +7,7 @@
 #   make agent-run      带 dylib 启动那份副本
 #   make serve-send     收发与协议服务 :8779（SEND_PORT= / PORT= 可改）
 #   make serve-web      历史助手 Web 服务 :8777（WEB_PORT= 可改）
+#   make serve-mcp      WeChat MCP HTTP 服务 :8780（MCP_PORT= 可改；默认 stdio 用 ./wxr mcp）
 #   make test      跑冒烟测试（不需要微信在跑）
 #   make fmt       粗略格式化检查（可选）
 #   make clean     清掉 build/ work/ out/ export/
@@ -21,7 +22,7 @@ TOOL_LIBS := $(SQLC)/lib/libsqlcipher.a $(OPENSSL)/lib/libcrypto.a
 CFLAGS    := -O2 -I$(SQLC)/include -I$(OPENSSL)/include
 LDFLAGS   := -framework Security -framework CoreFoundation -lz
 
-.PHONY: all tools agent agent-install agent-run serve-send serve-web probe test clean dist fmt
+.PHONY: all tools agent agent-install agent-run serve-send serve-web serve-mcp probe test clean dist fmt
 
 all: tools agent
 
@@ -64,6 +65,10 @@ serve-send:
 # 历史助手 Web 服务：三栏聊天记录 + 搜索 + AI 总结/草稿（默认 8777，需 wxr init）
 serve-web:
 	PYTHONPATH=src $(PY) -m wxr.web.server --port $(or $(WEB_PORT),8777)
+
+# WeChat MCP Server（HTTP JSON-RPC 模式，默认 8780，桥接 8779）
+serve-mcp:
+	PYTHONPATH=src $(PY) -m wxr.mcp --http --port $(or $(MCP_PORT),8780)
 
 probe: $(BUILD)/wxprobe
 	./$(BUILD)/wxprobe "/Applications/WeChat.app/Contents/Resources/wechat.dylib"

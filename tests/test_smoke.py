@@ -591,6 +591,13 @@ class FakeAgentCase(unittest.TestCase):
                 dj = _j.loads(r.read())
             self.assertFalse(dj["enabled"])
             self.assertEqual(dj["urls"], [])
+
+            # 6) Check non-blocking GET /api/sync/recent
+            c, rj = self._req("/api/sync/recent?since=0&limit=10")
+            self.assertEqual(c, 200)
+            self.assertTrue(rj["ok"])
+            self.assertGreaterEqual(rj["count"], 1)
+            self.assertEqual(rj["events"][-1]["text"], "hello keyless push")
         finally:
             wh_srv.shutdown()
             wh_srv.server_close()
@@ -725,3 +732,144 @@ class ProjectDecouplingCase(unittest.TestCase):
             s1.server_close()
             s2.shutdown()
             s2.server_close()
+
+
+class McpBridgeCase(unittest.TestCase):
+    def test_mcp_is_decoupled_from_core_wx_agent_and_web(self):
+        src = (SRC / "wxr/mcp.py").read_text()
+        for mod in ("from . import core", "from . import wx", "from . import agent", "web.server"):
+            self.assertNotIn(mod, src)
+
+    def test_mcp_profiles_allowlist_and_end_to_end_call(self):
+        import json as _j
+        import socket
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from wxr import mcp, sendapi
+
+        # Fake unix agent backing sendapi
+        sock_path = pathlib.Path(tempfile.mkdtemp()) / "fake_mcp_agent.sock"
+        srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv_sock.bind(str(sock_path))
+        srv_sock.listen(8)
+        stop_flag = {"stop": False}
+        seen_ops = []
+
+        def accept_loop():
+            while not stop_flag["stop"]:
+                try:
+                    srv_sock.settimeout(0.2)
+                    conn, _ = srv_sock.accept()
+                except Exception:
+                    continue
+                with conn:
+                    line = b""
+                    while not line.endswith(b"\n"):
+                        ch = conn.recv(4096)
+                        if not ch:
+                            break
+                        line += ch
+                    if not line:
+                        continue
+                    req = _j.loads(line.decode())
+                    op = req.get("op")
+                    seen_ops.append((op, req))
+                    if op == "ping":
+                        data = {"pid": 1234, "version": "4.2.2"}
+                    elif op == "resolve":
+                        data = {"ok": True, "core_live": True, "cgi_ok": True, "self_wxid": "wxid_self"}
+                    elif op == "sync_hook":
+                        data = {"hooked": True, "seq": 1}
+                    elif op == "sync_poll":
+                        data = {
+                            "hooked": True,
+                            "enabled": True,
+                            "seq": 1,
+                            "events": [{
+                                "seq": 1, "msg_id": 10, "new_msg_id": 999111, "msg_seq": 1,
+                                "msg_type": 1, "create_time": 1798100100,
+                                "from_user": "wxid_bob", "to_user": "wxid_self",
+                                "sender": "wxid_bob", "text": "hi mcp",
+                            }],
+                        }
+                    elif op == "send":
+                        data = {"via": "core", "wxid": req.get("wxid") or req.get("chat"), "dry": req.get("dry")}
+                    else:
+                        data = {"echo": op}
+                    conn.sendall((_j.dumps({"id": req["id"], "ok": True, "code": 0, "data": data}) + "\n").encode())
+
+        threading.Thread(target=accept_loop, daemon=True).start()
+        old_sock = os.environ.get("WXR_AGENT_SOCK")
+        os.environ["WXR_AGENT_SOCK"] = str(sock_path)
+        http_srv = ThreadingHTTPServer(("127.0.0.1", 0), sendapi.H)
+        http_srv.daemon_threads = True
+        port = http_srv.server_address[1]
+        threading.Thread(target=http_srv.serve_forever, daemon=True).start()
+
+        try:
+            base_url = f"http://127.0.0.1:{port}"
+            cfg_ro = mcp.McpConfig(base_url=base_url, profile="readonly")
+            cfg_ast = mcp.McpConfig(base_url=base_url, profile="assistant", allow_chats=["filehelper"])
+            cfg_full = mcp.McpConfig(base_url=base_url, profile="full")
+
+            # initialize + tools/list per profile
+            init_resp = mcp.handle_jsonrpc(cfg_ast, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            self.assertEqual(init_resp["result"]["serverInfo"]["name"], "wxr-wechat-mcp")
+            self.assertIsNone(mcp.handle_jsonrpc(cfg_ast, {"jsonrpc": "2.0", "method": "notifications/initialized"}))
+
+            ro_names = [t["name"] for t in mcp.handle_jsonrpc(cfg_ro, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]]
+            ast_names = [t["name"] for t in mcp.handle_jsonrpc(cfg_ast, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]]
+            full_names = [t["name"] for t in mcp.handle_jsonrpc(cfg_full, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]]
+            self.assertNotIn("wx_send_text", ro_names)
+            self.assertIn("wx_send_text", ast_names)
+            self.assertNotIn("wx_chatroom_manage", ast_names)
+            self.assertIn("wx_raw_cgi", full_names)
+
+            # wx_recent_events works end-to-end
+            ev_resp = mcp.handle_jsonrpc(cfg_ro, {
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "wx_recent_events", "arguments": {"since": 0, "limit": 10}},
+            })
+            self.assertFalse(ev_resp["result"]["isError"])
+            ev_data = _j.loads(ev_resp["result"]["content"][0]["text"])
+            self.assertEqual(ev_data["events"][0]["text"], "hi mcp")
+
+            # allowlist allows filehelper, blocks other chats
+            ok_send = mcp.handle_jsonrpc(cfg_ast, {
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "wx_send_text", "arguments": {"chat": "filehelper", "text": "ping", "dry": True}},
+            })
+            self.assertFalse(ok_send["result"]["isError"])
+            bad_send = mcp.handle_jsonrpc(cfg_ast, {
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {"name": "wx_send_text", "arguments": {"chat": "wxid_stranger", "text": "ping"}},
+            })
+            self.assertTrue(bad_send["result"]["isError"])
+            self.assertIn("白名单", bad_send["result"]["content"][0]["text"])
+
+            # resources/list + resources/read
+            res_list = mcp.handle_jsonrpc(cfg_ast, {"jsonrpc": "2.0", "id": 6, "method": "resources/list"})
+            self.assertEqual(len(res_list["result"]["resources"]), 2)
+            res_cap = mcp.handle_jsonrpc(cfg_ast, {
+                "jsonrpc": "2.0", "id": 7, "method": "resources/read",
+                "params": {"uri": "wxr://capabilities"},
+            })
+            cap_json = _j.loads(res_cap["result"]["contents"][0]["text"])
+            self.assertEqual(cap_json["allow_chats"], ["filehelper"])
+
+            # stdio CLI subprocess smoke (--print-config + stdio initialize)
+            p = subprocess.run([sys.executable, "-m", "wxr.mcp", "--print-config"],
+                               env={**os.environ, "PYTHONPATH": str(SRC)}, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0)
+            self.assertIn("mcpServers", p.stdout)
+        finally:
+            stop_flag["stop"] = True
+            http_srv.shutdown()
+            http_srv.server_close()
+            srv_sock.close()
+            if sock_path.exists():
+                sock_path.unlink()
+            if old_sock is None:
+                os.environ.pop("WXR_AGENT_SOCK", None)
+            else:
+                os.environ["WXR_AGENT_SOCK"] = old_sock

@@ -119,6 +119,7 @@ make agent-run
 | **`127.0.0.1:8777`** | `./wxr web`（或 `make serve-web`） | **项目 B · 历史助手 Web 服务**：三栏界面 `web/ui.html`、历史浏览、全文搜索、AI 总结与回复建议（需 `wxr init`） | `--port` / `WXR_WEB_PORT` / `WEB_PORT=`；`--ui` / `WXR_WEB_UI`（自带 CORS） |
 | **`127.0.0.1:8778`** | DSH 插件加载后自动拉起 | **DeepSeek Harness 插件本地服务**：供左侧栏「微信记录」页面调用 | 环境变量 `WX_BROWSER_PORT` |
 | **`127.0.0.1:8765`** | `./wxr serve` | **离线导出浏览与搜索服务**：托管 `wxr html` 生成的 `export/` 静态页 | `./wxr serve <端口>` |
+| **`127.0.0.1:8780` / `stdio`** | `./wxr mcp`（或 `make serve-mcp`） | **WeChat MCP Server**：完全解耦的 MCP JSON-RPC 桥接（透传 `:8779`，支持权限档位与会话白名单） | `--profile readonly\|assistant\|full`；`--allow-chats`；`--http --port 8780` |
 | **自定义（如 `:9000`）** | 你自己的接收端服务 | **Webhook 接收端示例地址**：配合 `--webhook http://127.0.0.1:9000/wechat-hook` 使用，仓库不内置监听 `9000` | `--webhook` 参数 |
 | **Unix Domain Socket** | `make agent-run` 后创建 | `wxagent.sock`（位于微信容器 `tmp/wxagent.sock` 或 `$TMPDIR/wxagent.sock`），`wxagent.dylib` 进程内通信入口 | `WXR_AGENT_SOCK` 环境变量 |
 
