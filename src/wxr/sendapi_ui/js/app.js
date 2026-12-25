@@ -779,6 +779,22 @@ function bindConsole() {
     }
   });
 
+  document.getElementById("wh-test")?.addEventListener("click", async () => {
+    const urlsRaw = (document.getElementById("wh-urls")?.value || "").trim();
+    const body = urlsRaw ? { url: urlsRaw } : {};
+    const sec = document.getElementById("wh-secret")?.value;
+    if (sec !== undefined && sec !== "") body.secret = sec;
+    const res = await apiRequest("POST", "/api/webhook/test", body);
+    const first = (res.json && res.json.results && res.json.results[0]) || {};
+    if (res.json && res.json.ok) {
+      refreshGlobalStatus();
+      showToast(`测试投递成功 HTTP ${first.status} (${first.elapsed_ms ?? 0}ms)`);
+    } else {
+      refreshGlobalStatus();
+      showToast(`测试投递失败: ${first.error || (res.json && res.json.error) || res.status}`, true);
+    }
+  });
+
   document.getElementById("c-reload-log")?.addEventListener("click", loadAgentLog);
 }
 

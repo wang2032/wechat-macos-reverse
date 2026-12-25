@@ -140,11 +140,11 @@ class _WebhookHub:
         for u in urls:
             self._pool.submit(self._post_one, u, payload, secret)
 
-    def _post_one(self, url: str, payload: bytes, secret: str):
+    def _post_one(self, url: str, payload: bytes, secret: str, event_name: str = "message"):
         headers = {
             "Content-Type": "application/json; charset=utf-8",
             "User-Agent": "wxr-sendapi/1",
-            "X-WXR-Event": "message",
+            "X-WXR-Event": event_name,
         }
         if secret:
             sig = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
@@ -180,6 +180,27 @@ class _WebhookHub:
                 self._sent += 1
             else:
                 self._failed += 1
+        return {"url": url, "ok": ok, "status": last_status, "error": last_err}
+
+    def send_test(self, urls_override: list[str] | None = None,
+                  secret_override: str | None = None) -> list[dict]:
+        with self._lock:
+            urls = list(urls_override) if urls_override is not None else list(self._urls)
+            secret = secret_override if secret_override is not None else self._secret
+        ev = {
+            "type": "test",
+            "source": "wxr-sendapi",
+            "ts": int(time.time()),
+            "text": "wxr webhook test ping",
+        }
+        payload = json.dumps(ev, ensure_ascii=False).encode("utf-8")
+        results = []
+        for u in urls:
+            t0 = time.monotonic()
+            r = self._post_one(u, payload, secret, event_name="test")
+            r["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+            results.append(r)
+        return results
 
 
 _WEBHOOK = _WebhookHub()
@@ -262,6 +283,11 @@ class _RealtimeSyncHub:
         else:
             chat = from_u or to_u
         mt = int(raw.get("msg_type") or 0)
+        push = raw.get("push_content") or ""
+        chat_name = _lookup_display_name(chat)
+        sender_name = _lookup_display_name(sender)
+        if not sender_name and ": " in push and not mine:
+            sender_name = push.split(": ", 1)[0].strip()
         return {
             "type": "message",
             "source": "newsync",
@@ -273,13 +299,15 @@ class _RealtimeSyncHub:
             "msg_type": mt,
             "kind": _MSG_KIND.get(mt, f"type{mt}"),
             "chat": chat,
+            "chat_name": chat_name,
             "from_user": from_u,
             "to_user": to_u,
             "sender": sender,
+            "sender_name": sender_name,
             "mine": mine,
             "text": raw.get("text") or "",
             "raw_content": raw.get("raw_content") or "",
-            "push_content": raw.get("push_content") or "",
+            "push_content": push,
         }
 
     def _loop(self):
@@ -491,6 +519,54 @@ def _pb_str_bytes(field: int, s: str) -> bytes:
 
 _FRIENDS_CACHE: dict = {"ts": 0.0, "sock": "", "self_wxid": "", "seq_wx": 0,
                         "seq_cr": 0, "continue": 0, "wxids": [], "info": {}}
+_NAME_WARM_STATE = {"ts": 0.0, "running": False, "db_ts": 0.0, "db_names": {}}
+
+
+def _warm_friends_async():
+    now = time.time()
+    if _NAME_WARM_STATE["running"] or now - _NAME_WARM_STATE["ts"] < 90.0:
+        return
+    if not A.available():
+        return
+    _NAME_WARM_STATE["running"] = True
+    _NAME_WARM_STATE["ts"] = now
+
+    def _run():
+        try:
+            _fetch_friends_via_cgi(detail=True, limit=500, refresh=False)
+        except Exception:                                  # noqa: BLE001
+            pass
+        finally:
+            _NAME_WARM_STATE["running"] = False
+
+    threading.Thread(target=_run, name="wxr-name-warm", daemon=True).start()
+
+
+def _lookup_display_name(wxid: str) -> str:
+    s = (wxid or "").strip()
+    if not s:
+        return ""
+    if s == "filehelper":
+        return "文件传输助手"
+    meta = (_FRIENDS_CACHE.get("info") or {}).get(s)
+    if meta:
+        name = (meta.get("remark") or meta.get("nickname") or "").strip()
+        if name:
+            return name
+    # 若已配置本地密钥，可安全兜底读一次名字缓存（不阻塞、120s 冷却）
+    now = time.time()
+    if now - _NAME_WARM_STATE["db_ts"] > 120.0:
+        _NAME_WARM_STATE["db_ts"] = now
+        try:
+            from . import core
+            _NAME_WARM_STATE["db_names"] = core.names() or {}
+        except (Exception, SystemExit):
+            _NAME_WARM_STATE["db_names"] = {}
+    db_name = (_NAME_WARM_STATE["db_names"].get(s) or "").strip()
+    if db_name:
+        return db_name
+    _warm_friends_async()
+    return ""
 
 
 def _wxid_kind(u: str) -> str:
@@ -905,7 +981,7 @@ class H(BaseHTTPRequestHandler):
             d, err = _agent("sync_hook", 10.0, enable=1) if qs.get("install") == "1" else (None, None)
             if err:
                 return self._json({"ok": False, **err}, _http_code(err["code"]))
-            out = {"ok": True, "hub": _SYNC_HUB.status()}
+            out = {"ok": True, "agent_alive": A.available(), "hub": _SYNC_HUB.status()}
             if d is not None:
                 out["agent"] = d
             return self._json(out)
@@ -1441,6 +1517,24 @@ class H(BaseHTTPRequestHandler):
             if _WEBHOOK.enabled():
                 _SYNC_HUB.ensure_started()
             return self._json({"ok": True, **_WEBHOOK.snapshot(), "sync": _SYNC_HUB.status()})
+        if path == "/api/webhook/test":
+            raw_urls = body.get("urls")
+            if raw_urls is None and "url" in body:
+                u = body.get("url")
+                raw_urls = [u] if isinstance(u, str) else (u or [])
+            if isinstance(raw_urls, str):
+                raw_urls = [x for x in raw_urls.split(",") if x.strip()]
+            clean_urls = None
+            if raw_urls is not None:
+                clean_urls, bad = _valid_webhook_urls(list(raw_urls))
+                if bad:
+                    return self._json({"ok": False, "error": bad}, 400)
+            elif not _WEBHOOK.enabled():
+                return self._json({"ok": False, "error": "未配置 webhook URL，也未传 url"}, 400)
+            sec = body.get("secret") if "secret" in body else None
+            results = _WEBHOOK.send_test(urls_override=clean_urls, secret_override=sec)
+            all_ok = bool(results) and all(r.get("ok") for r in results)
+            return self._json({"ok": all_ok, "results": results, **_WEBHOOK.snapshot()})
         if path == "/api/sync/hook":
             enable = bool(body.get("enable", True))
             d, err = _agent("sync_hook", 15.0, enable=1 if enable else 0)

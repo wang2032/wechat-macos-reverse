@@ -516,6 +516,7 @@ export function renderConsole(root, state, actions) {
               </label>
               <div class="row">
                 <button class="btn primary grow" id="wh-save">保存配置</button>
+                <button class="btn" id="wh-test" title="立即发一条测试事件验证 9000 连通性">测试投递</button>
                 <button class="btn danger" id="wh-clear">清空</button>
               </div>
               <div style="font-size:11.5px;color:var(--fg-2);border-top:1px solid var(--border-1);padding-top:8px">
@@ -559,10 +560,12 @@ export function renderStreamItem(ev) {
   }
   const t = ev.ts ? new Date(ev.ts * 1000).toLocaleTimeString() : "";
   const chat = ev.chat || "";
+  const chatTitle = ev.chat_name ? `${ev.chat_name} (${chat})` : chat;
+  const senderTitle = ev.sender_name ? `${ev.sender_name} · ${ev.sender || ""}` : (ev.sender || "");
   return `
     <div class="ev-row ${ev.mine ? "mine" : ""}">
       <div class="ev-meta">
-        <span>${escapeHtml(t)} · <strong>${escapeHtml(chat)}</strong> (${escapeHtml(ev.sender || "")})</span>
+        <span>${escapeHtml(t)} · <strong>${escapeHtml(chatTitle)}</strong> · ${escapeHtml(senderTitle)}</span>
         <span class="row" style="gap:6px">
           <span class="ev-kind">${escapeHtml(ev.kind || "")}</span>
           <span>seq=${ev.seq ?? "?"} · new_msg_id=${ev.new_msg_id ?? "?"}</span>

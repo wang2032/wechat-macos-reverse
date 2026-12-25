@@ -573,7 +573,17 @@ class FakeAgentCase(unittest.TestCase):
             self.assertEqual(body["chat"], "wxid_alice")
             self.assertEqual(body["text"], "hello keyless push")
             self.assertEqual(body["kind"], "文本")
+            self.assertEqual(body["chat_name"], "测试好友")
+            self.assertEqual(body["sender_name"], "测试好友")
             self.assertFalse(body["mine"])
+
+            # 4.5) Test POST /api/webhook/test
+            c, tj = self._req("/api/webhook/test", {})
+            self.assertEqual(c, 200)
+            self.assertTrue(tj["ok"])
+            self.assertEqual(tj["results"][0]["status"], 200)
+            self.assertGreaterEqual(len(received), 2)
+            self.assertEqual(received[-1][2]["type"], "test")
 
             # Verify keyless SSE received hello + message
             self.assertTrue(any(e.get("type") == "hello" and e.get("mode") == "newsync" for e in sse_events))
@@ -856,6 +866,18 @@ class McpBridgeCase(unittest.TestCase):
             })
             cap_json = _j.loads(res_cap["result"]["contents"][0]["text"])
             self.assertEqual(cap_json["allow_chats"], ["filehelper"])
+
+            # wx_webhook get allowed in assistant, set blocked in assistant, allowed in full
+            wh_get = mcp.handle_jsonrpc(cfg_ast, {
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": {"name": "wx_webhook", "arguments": {"action": "get"}},
+            })
+            self.assertFalse(wh_get["result"]["isError"])
+            wh_set_blocked = mcp.handle_jsonrpc(cfg_ast, {
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": {"name": "wx_webhook", "arguments": {"action": "set", "url": "http://127.0.0.1:9000/hook"}},
+            })
+            self.assertTrue(wh_set_blocked["result"]["isError"])
 
             # stdio CLI subprocess smoke (--print-config + stdio initialize)
             p = subprocess.run([sys.executable, "-m", "wxr.mcp", "--print-config"],

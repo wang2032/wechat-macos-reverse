@@ -118,6 +118,7 @@
 | 系统 | `POST` | `/api/ping` | Agent Socket 探活 | 免密钥 | [§2.3](#23-get-apistatus--get-apitree--get-apilog--post-apiping) |
 | 实时推送 | `GET` | `/api/events` | `newsync` (`138`) SSE 流 / DB 轮询 | `sync`/`auto` 免密钥 | [§3.2](#32-get-apieventssse-实时消息流) |
 | 实时推送 | `GET`/`POST`/`DELETE` | `/api/webhook` | `newsync` (`138`) → 异步 HTTP POST | 免密钥 | [§3.3](#33-get--post--delete-apiwebhookwebhook-配置管理) |
+| 实时推送 | `POST` | `/api/webhook/test` | 立即发送一条测试 Webhook 校验连通与验签 | 免密钥 | [§3.3](#33-get--post--delete-apiwebhookwebhook-配置管理) |
 | 实时推送 | `GET` | `/api/sync/status` | 实时总线 `_SYNC_HUB` 与 `sync_hook` 状态 | 免密钥 | [§3.5](#35-get-apisyncstatus--post-apisynchook--get-apisyncrecent) |
 | 实时推送 | `GET` | `/api/sync/recent` | 非阻塞拉取 `newsync` 内存队列最近消息 | 免密钥 | [§3.5](#35-get-apisyncstatus--post-apisynchook--get-apisyncrecent) |
 | 实时推送 | `POST` | `/api/sync/hook` | 启用/停用进程内 `newsync` Hook | 免密钥 | [§3.5](#35-get-apisyncstatus--post-apisynchook--get-apisyncrecent) |
@@ -281,6 +282,8 @@ curl -N "http://127.0.0.1:8779/api/events?mode=sync&chat=123456@chatroom"
 
 3. **`DELETE /api/webhook`**：清空所有 Webhook URL 与签名密钥（不影响正在连接的 SSE 订阅）。
 
+4. **`POST /api/webhook/test`**：向当前已配置（或 Body 临时指定的 `url`）发送一条 `X-WXR-Event: test` 测试事件，同步返回投递状态码、错误信息与耗时毫秒数。
+
 ### 3.4 Webhook 投递格式、超时重试与 HMAC 验签示例
 
 - **投递规则**：
@@ -306,9 +309,11 @@ curl -N "http://127.0.0.1:8779/api/events?mode=sync&chat=123456@chatroom"
     "msg_type": 1,
     "kind": "文本",
     "chat": "123456@chatroom",
+    "chat_name": "项目讨论群",
     "from_user": "123456@chatroom",
     "to_user": "wxid_self",
     "sender": "wxid_member01",
+    "sender_name": "张三",
     "mine": false,
     "text": "下午三点开会",
     "raw_content": "wxid_member01:\n下午三点开会",
@@ -328,9 +333,11 @@ curl -N "http://127.0.0.1:8779/api/events?mode=sync&chat=123456@chatroom"
   | `msg_type` | int | 原始整型消息类型：常见有 `1` 文本、`3` 图片、`34` 语音、`43` 视频、`47` 表情、`48` 位置、`49` 应用卡片/引用/文件/转账通知 XML、`50` 音视频通话、`10000` 系统消息、`10002` 撤回通知 |
   | `kind` | string | 可读中文类型标签（如 `"文本"`/`"图片"`/`"语音"`/`"卡片"`/`"撤回"`；未映射类型返回 `"type<N>"`） |
   | `chat` | string | 会话 ID（群消息固定为 `...@chatroom`；私聊若别人发来为 `from_user`，自己发出为 `to_user`） |
+  | `chat_name` | string | 自动解析的会话展示名（备注/昵称/群名；免密钥优先从在线好友缓存获取，未命中返回空串并触发异步预热） |
   | `from_user` | string | `AddMsg.FromUserName` 原始值 |
   | `to_user` | string | `AddMsg.ToUserName` 原始值 |
   | `sender` | string | 实际发送人 `wxid`（群聊消息已自动从 `raw_content` 剥离 `<wxid>:\n` 前缀作为 `sender`；私聊等于 `from_user`） |
+  | `sender_name` | string | 自动解析的发送人展示名（备注/昵称/`push_content` 前缀兜底） |
   | `mine` | bool | 若 `sender == self_wxid` 或 `from_user == self_wxid` 则为 `true` |
   | `text` | string | 剥离群前缀后的纯正文（或 XML 原文） |
   | `raw_content` | string | `AddMsg.Content` 未加工原始全文 |

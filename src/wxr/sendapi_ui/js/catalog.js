@@ -109,6 +109,16 @@ export const API_GROUPS = [
         },
       },
       {
+        id: "webhook-test",
+        method: "POST",
+        path: "/api/webhook/test",
+        title: "发送 Webhook 测试包",
+        proto: "X-WXR-Event: test",
+        keyless: true,
+        desc: "同步向当前（或指定）Webhook URL 发送一条测试事件，立即验证连通性与 HMAC 验签。",
+        defaultBody: {},
+      },
+      {
         id: "webhook-del",
         method: "DELETE",
         path: "/api/webhook",

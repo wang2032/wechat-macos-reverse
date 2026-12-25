@@ -278,6 +278,25 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "wx_webhook",
+        "min_profile": "assistant",
+        "description": (
+            "查看或测试微信实时推送 Webhook（action='get'/'test' 在 assistant 档可用；"
+            "action='set'/'clear' 需要 full 档位）。"
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["get", "test", "set", "clear"], "default": "get"},
+                "url": {"type": "string", "description": "接收 Webhook URL（set/test 可用）"},
+                "secret": {"type": "string", "description": "HMAC-SHA256 签名密钥（可选）"},
+                "self_echo": {"type": "boolean", "description": "是否也推送自己发出的消息", "default": False},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "wx_chatroom_manage",
         "min_profile": "full",
         "description": "群聊管理（高危操作）：建群、拉人、邀请、踢人、审批入群、改群名、设群公告。",
@@ -498,6 +517,28 @@ def execute_tool(cfg: McpConfig, name: str, args: dict[str, Any] | None) -> dict
                 "create_time": int(a.get("create_time") or 0),
             },
         )
+
+    if name == "wx_webhook":
+        act = a.get("action") or "get"
+        if act == "get":
+            return _http_call(cfg, "GET", "/api/webhook")
+        if act == "test":
+            body = {}
+            if a.get("url"):
+                body["url"] = a["url"]
+            if "secret" in a:
+                body["secret"] = a["secret"]
+            return _http_call(cfg, "POST", "/api/webhook/test", body=body)
+        if PROFILES[cfg.profile] < PROFILES["full"]:
+            raise ValueError(f"wx_webhook action='{act}' 需要 profile='full'（当前为 '{cfg.profile}'）")
+        if act == "clear":
+            return _http_call(cfg, "DELETE", "/api/webhook")
+        if act == "set":
+            body = {"url": a.get("url") or "", "self_echo": bool(a.get("self_echo", False))}
+            if "secret" in a:
+                body["secret"] = a["secret"]
+            return _http_call(cfg, "POST", "/api/webhook", body=body)
+        raise ValueError(f"不支持的 webhook action: {act}")
 
     if name == "wx_chatroom_manage":
         act = a.get("action")
@@ -733,13 +774,25 @@ def serve_stdio(cfg: McpConfig):
             sys.stdout.flush()
 
 
-def serve_http(cfg: McpConfig, host: str = "127.0.0.1", port: int = 8780):
+def serve_http(cfg: McpConfig, host: str = "127.0.0.1", port: int = 8780, cors: str = ""):
     class McpHttpHandler(BaseHTTPRequestHandler):
         server_version = "wxr-mcp/1"
 
         def log_message(self, fmt, *a):
             if a and str(a[1]).startswith(("4", "5")):
                 print(f"[wxr-mcp] {self.address_string()} {fmt % a}", file=sys.stderr, flush=True)
+
+        def end_headers(self):
+            if cors:
+                self.send_header("Access-Control-Allow-Origin", cors)
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            super().end_headers()
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def _send_json(self, obj: Any, code: int = 200):
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -819,6 +872,8 @@ def main(argv: list[str] | None = None):
     p.add_argument("--http", action="store_true", help="使用 HTTP 模式而非 stdio（默认监听 127.0.0.1:8780/mcp）")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=int(os.environ.get("WXR_MCP_PORT") or 8780))
+    p.add_argument("--cors", nargs="?", const="*", default=os.environ.get("WXR_CORS_ORIGIN") or "",
+                   help="HTTP 模式下启用 CORS（默认 *）")
     p.add_argument("--print-config", action="store_true", help="打印通用 mcpServers 配置 JSON 后退出")
     a = p.parse_args(argv)
 
@@ -834,7 +889,7 @@ def main(argv: list[str] | None = None):
         print_client_config(cfg)
         return
     if a.http:
-        serve_http(cfg, host=a.host, port=a.port)
+        serve_http(cfg, host=a.host, port=a.port, cors=a.cors)
     else:
         serve_stdio(cfg)
 
