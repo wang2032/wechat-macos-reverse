@@ -290,6 +290,11 @@ def sync_poll(since: int = 0, timeout_ms: int = 20000, limit: int = 50) -> dict:
     return call("sync_poll", t, since=int(since), timeout_ms=int(timeout_ms), limit=int(limit))
 
 
+def dat_keys(timeout: float = 10.0) -> dict:
+    """从运行中的微信 AccountContext 提取 .dat V2 XOR 与 AES 密钥。"""
+    return call("dat_keys", timeout)
+
+
 def wait_ready(timeout: float = 30.0) -> bool:
     """等 agent 起来；微信启动时 dylib 会晚一点就绪。"""
     end = time.time() + timeout

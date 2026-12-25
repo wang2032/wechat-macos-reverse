@@ -895,3 +895,153 @@ class McpBridgeCase(unittest.TestCase):
                 os.environ.pop("WXR_AGENT_SOCK", None)
             else:
                 os.environ["WXR_AGENT_SOCK"] = old_sock
+
+
+class MediaCase(unittest.TestCase):
+    """独立验证 .dat (V1/V2/经典 XOR) 解密、VoiceOpus -> WAV、:8779 媒体接口与 MCP 工具。"""
+
+    def test_dat_v2_v1_and_xor_roundtrip(self):
+        from wxr import media
+        # Synthetic JPEG (2048 bytes: JPEG SOI + body + JPEG EOI FF D9)
+        fake_jpg = b"\xff\xd8\xff\xe0" + bytes((i * 37) & 0xFF for i in range(2042)) + b"\xff\xd9"
+        key = "abc123def4567890fedcba0987654321"
+        v2 = media.encrypt_dat_v2_bytes(fake_jpg, xor_key=0xED, aes_key=key, aes_size=1024, xor_size=600, version=2)
+        hdr = media.parse_dat_v2_header(v2)
+        self.assertEqual(hdr["version"], 2)
+        self.assertEqual(hdr["aes_size"], 1024)
+        self.assertEqual(hdr["xor_size"], 600)
+        self.assertEqual(hdr["mid_size"], len(fake_jpg) - 1024 - 600)
+
+        # Should auto-detect xor_key=0xed from FF D9 trailer even without passing xor_key
+        out, meta = media.decode_dat_bytes(v2, aes_key=key)
+        self.assertEqual(out, fake_jpg)
+        self.assertEqual(meta["container"], "dat_v2")
+        self.assertEqual(meta["format"], "jpeg")
+        self.assertEqual(meta["xor_key"], 0xED)
+
+        # V1 container roundtrip
+        v1 = media.encrypt_dat_v2_bytes(fake_jpg, xor_key=0x5A, aes_key=key, aes_size=1024, version=1)
+        out1, meta1 = media.decode_dat_bytes(v1, xor_key=0x5A, aes_key=key)
+        self.assertEqual(out1, fake_jpg)
+        self.assertEqual(meta1["container"], "dat_v1")
+
+        # Classic 1-byte XOR PNG roundtrip (no key given -> auto-inferred)
+        fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x11\x22\x33\x44" * 8
+        xor_png = bytes(b ^ 0xA7 for b in fake_png)
+        out_png, meta_png = media.decode_dat_bytes(xor_png)
+        self.assertEqual(out_png, fake_png)
+        self.assertEqual(meta_png["format"], "png")
+        self.assertEqual(meta_png["xor_key"], 0xA7)
+
+    def test_voice_opus_roundtrip_if_wechat_installed(self):
+        from wxr import media
+        if media.multimedia_dylib_path() is None:
+            self.skipTest("MultiMediaDyn.framework not installed")
+        import ctypes
+        mm = media._load_multimedia_dyn()
+        enc = mm.VoiceOpus_Encode
+        enc.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+        enc.restype = ctypes.c_int
+        ctx = mm.VoiceOpus_Create()
+        self.assertTrue(ctx)
+        try:
+            self.assertEqual(mm.VoiceOpus_Init(ctx, 24000, 1, 64000, 0), 0)
+            pcm = (ctypes.c_int16 * 960)(*([800, -800] * 480))
+            pkt = ctypes.create_string_buffer(4096)
+            plen = ctypes.c_int(0)
+            self.assertEqual(enc(ctx, pcm, 1920, pkt, 4096, ctypes.byref(plen)), 0)
+            blob = pkt.raw[: plen.value]
+        finally:
+            mm.VoiceOpus_Destroy(ctx)
+
+        wav, wmeta = media.voice_opus_to_wav(blob)
+        self.assertTrue(wav.startswith(b"RIFF"))
+        self.assertEqual(wmeta["format"], "wav")
+        self.assertEqual(wmeta["sample_rate"], 24000)
+        self.assertGreater(wmeta["pcm_bytes"], 0)
+
+    def test_sendapi_media_endpoints_and_mcp_tool(self):
+        import base64 as _b64
+        import json as _j
+        import pathlib as _p
+        import tempfile
+        import threading
+        import urllib.parse as _up
+        import urllib.request as _u
+        from http.server import ThreadingHTTPServer
+        from wxr import mcp, media, sendapi
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = _p.Path(td)
+            old_cfg = os.environ.get("WXR_CONFIG")
+            old_state = os.environ.get("WXR_STATE")
+            os.environ["WXR_CONFIG"] = str(td_p / "config.json")
+            os.environ["WXR_STATE"] = str(td_p / "state")
+            fake_jpg = b"\xff\xd8\xff\xe0" + bytes(range(256)) * 5 + b"\xff\xd9"
+            key = "0123456789abcdef0123456789abcdef"
+            dat_blob = media.encrypt_dat_v2_bytes(fake_jpg, xor_key=0xC3, aes_key=key, aes_size=512)
+            dat_path = td_p / "sample.dat"
+            dat_path.write_bytes(dat_blob)
+            out_path = td_p / "decoded.jpg"
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), sendapi.H)
+            srv.daemon_threads = True
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                # 1) Save keys via POST /api/media/keys
+                req_k = _u.Request(
+                    f"{base}/api/media/keys",
+                    data=_j.dumps({"aes_key": key, "xor_key": "c3"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with _u.urlopen(req_k, timeout=5) as r:
+                    kj = _j.loads(r.read())
+                self.assertTrue(kj["ok"])
+                self.assertTrue(kj["has_aes_key"])
+                self.assertEqual(kj["xor_hex"], "c3")
+
+                # 2) GET /api/media/file returns raw decoded JPEG bytes
+                with _u.urlopen(f"{base}/api/media/file?path={_up.quote(str(dat_path))}", timeout=5) as r:
+                    self.assertEqual(r.headers.get("Content-Type"), "image/jpeg")
+                    self.assertEqual(r.read(), fake_jpg)
+
+                # 3) MCP wx_decode_media (readonly profile) decodes path & writes output
+                cfg_ro = mcp.McpConfig(base_url=base, profile="readonly")
+                ro_names = [t["name"] for t in mcp.allowed_tools(cfg_ro)]
+                self.assertIn("wx_decode_media", ro_names)
+                resp = mcp.execute_tool(cfg_ro, "wx_decode_media", {
+                    "action": "decode",
+                    "data_b64": _b64.b64encode(dat_blob).decode(),
+                    "return_b64": True,
+                })
+                self.assertTrue(resp["ok"])
+                self.assertEqual(resp["format"], "jpeg")
+                self.assertEqual(_b64.b64decode(resp["output_b64"]), fake_jpg)
+
+                # Inspect via MCP
+                ins = mcp.execute_tool(cfg_ro, "wx_decode_media", {
+                    "action": "inspect",
+                    "path": str(dat_path),
+                })
+                self.assertTrue(ins["ok"])
+                self.assertEqual(ins["container"], "dat_v2")
+                self.assertEqual(ins["inferred_xor_hex"], "c3")
+
+                # CLI decode roundtrip
+                _, cli_meta = media.decode_file(str(dat_path), out_path=out_path)
+                self.assertEqual(cli_meta["format"], "jpeg")
+                self.assertEqual(out_path.read_bytes(), fake_jpg)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                if old_cfg is None:
+                    os.environ.pop("WXR_CONFIG", None)
+                else:
+                    os.environ["WXR_CONFIG"] = old_cfg
+                if old_state is None:
+                    os.environ.pop("WXR_STATE", None)
+                else:
+                    os.environ["WXR_STATE"] = old_state

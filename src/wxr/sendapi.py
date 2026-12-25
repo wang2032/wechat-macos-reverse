@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import hmac
 import json
@@ -60,6 +61,21 @@ _STATIC_MIME = {
     ".json": "application/json; charset=utf-8",
     ".svg": "image/svg+xml",
     ".png": "image/png",
+}
+
+_MEDIA_MIME = {
+    "jpeg": "image/jpeg",
+    "jpg": "image/jpeg",
+    "png": "image/png",
+    "gif": "image/gif",
+    "webp": "image/webp",
+    "bmp": "image/bmp",
+    "tiff": "image/tiff",
+    "wxgf": "application/octet-stream",
+    "wav": "audio/wav",
+    "opus": "audio/ogg",
+    "silk": "application/octet-stream",
+    "amr": "audio/amr",
 }
 
 # agent 是单连接的，串行化所有调用
@@ -1002,6 +1018,43 @@ class H(BaseHTTPRequestHandler):
                 "count": len(events),
                 "events": events,
             })
+        if path == "/api/media/keys":
+            from . import media as M
+            try:
+                keys = M.get_dat_keys(
+                    account=(qs.get("account") or None),
+                    refresh=(qs.get("refresh") == "1"),
+                    allow_agent=True,
+                )
+                return self._json({"ok": True, **keys})
+            except M.MediaError as e:
+                return self._json({"ok": False, "error": str(e)}, 400)
+        if path == "/api/media/file":
+            from . import media as M
+            mpath = qs.get("path", "").strip()
+            if not mpath:
+                return self._json({"ok": False, "error": "缺 path"}, 400)
+            try:
+                raw_mode = qs.get("raw", "0") in ("1", "true", "yes")
+                out_bytes, meta = M.decode_file(
+                    mpath,
+                    xor_key=qs.get("xor_key") or None,
+                    aes_key=qs.get("aes_key") or None,
+                    decode_wxgf=not raw_mode,
+                    write_output=False,
+                )
+                ctype = _MEDIA_MIME.get(meta.get("format") or "", "application/octet-stream")
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(out_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                if CORS_ORIGIN:
+                    self.send_header("Access-Control-Allow-Origin", CORS_ORIGIN)
+                self.end_headers()
+                self.wfile.write(out_bytes)
+                return
+            except M.MediaError as e:
+                return self._json({"ok": False, "error": str(e)}, 422)
         return self._json({"ok": False, "error": "无此接口"}, 404)
 
     def do_DELETE(self):
@@ -1543,6 +1596,105 @@ class H(BaseHTTPRequestHandler):
             if enable:
                 _SYNC_HUB.ensure_started()
             return self._json({"ok": True, **(d or {}), "hub": _SYNC_HUB.status()})
+        if path == "/api/media/keys":
+            from . import media as M
+            try:
+                aes_key = (body.get("aes_key") or "").strip()
+                xor_key_raw = body.get("xor_key")
+                if aes_key or xor_key_raw is not None:
+                    cur = M.load_cached_dat_keys(body.get("account") or None)
+                    if xor_key_raw is not None and xor_key_raw != "":
+                        xk = M._parse_xor_key(xor_key_raw)
+                        cur["xor_key"] = xk
+                        cur["xor_hex"] = f"{xk:02x}"
+                    if aes_key:
+                        cur["aes_key"] = aes_key
+                        cur["aes_key16"] = M.normalize_aes_key16(aes_key).decode("latin-1")
+                    cur["source"] = "manual"
+                    p = M.save_cached_dat_keys(cur, account=(body.get("account") or None))
+                    keys = M.get_dat_keys(account=(body.get("account") or None), allow_agent=False)
+                    return self._json({"ok": True, "saved": str(p), **keys})
+                keys = M.get_dat_keys(
+                    account=(body.get("account") or None),
+                    refresh=bool(body.get("refresh")),
+                    allow_agent=True,
+                )
+                return self._json({"ok": True, **keys})
+            except M.MediaError as e:
+                return self._json({"ok": False, "error": str(e)}, 400)
+        if path == "/api/media/inspect":
+            from . import media as M
+            mpath = (body.get("path") or "").strip()
+            b64 = (body.get("data_b64") or "").strip()
+            if not mpath and not b64:
+                return self._json({"ok": False, "error": "缺 path 或 data_b64"}, 400)
+            try:
+                if mpath:
+                    return self._json({"ok": True, **M.inspect_file(mpath)})
+                raw = base64.b64decode(b64)
+                hdr = M.parse_dat_v2_header(raw)
+                info = {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
+                        "head_hex": raw[:16].hex()}
+                if hdr:
+                    info["container"] = f"dat_v{hdr['version']}"
+                    info.update(hdr)
+                else:
+                    info["container"] = "plain"
+                    info["format"] = M.detect_format(raw)
+                    if info["format"] == "wxgf" or M.is_wxgf(raw):
+                        info["format"] = "wxgf"
+                        info["wxgf"] = M.get_wxgf_info(raw)
+                return self._json({"ok": True, **info})
+            except (M.MediaError, ValueError) as e:
+                return self._json({"ok": False, "error": str(e)}, 422)
+        if path == "/api/media/decode":
+            from . import media as M
+            mpath = (body.get("path") or "").strip()
+            b64 = (body.get("data_b64") or "").strip()
+            if not mpath and not b64:
+                return self._json({"ok": False, "error": "缺 path 或 data_b64"}, 400)
+            try:
+                decode_wxgf = bool(body.get("decode_wxgf", True))
+                xor_k = body.get("xor_key")
+                aes_k = body.get("aes_key")
+                write_out = body.get("write_output")
+                out_path = body.get("out_path") or None
+                if mpath:
+                    if write_out is None:
+                        write_out = True
+                    out_bytes, meta = M.decode_file(
+                        mpath,
+                        out_path=out_path,
+                        xor_key=xor_k if xor_k != "" else None,
+                        aes_key=aes_k or None,
+                        decode_wxgf=decode_wxgf,
+                        write_output=bool(write_out),
+                    )
+                    ret_b64 = bool(body.get("return_b64", False))
+                else:
+                    raw = base64.b64decode(b64)
+                    out_bytes, meta = M.decode_media_bytes(
+                        raw,
+                        xor_key=xor_k if xor_k != "" else None,
+                        aes_key=aes_k or None,
+                        decode_wxgf=decode_wxgf,
+                    )
+                    meta["input_size"] = len(raw)
+                    meta["output_size"] = len(out_bytes)
+                    meta["sha256"] = hashlib.sha256(out_bytes).hexdigest()
+                    if write_out or out_path:
+                        ext = M._EXT_MAP.get(meta.get("format") or "", ".bin")
+                        dst = pathlib.Path(os.path.expanduser(str(out_path))) if out_path else M.cache_dir() / f"{meta['sha256'][:16]}{ext}"
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(out_bytes)
+                        meta["output"] = str(dst)
+                    ret_b64 = bool(body.get("return_b64", True))
+                meta["mime"] = _MEDIA_MIME.get(meta.get("format") or "", "application/octet-stream")
+                if ret_b64:
+                    meta["output_b64"] = base64.b64encode(out_bytes).decode("ascii")
+                return self._json({"ok": True, **meta})
+            except (M.MediaError, ValueError) as e:
+                return self._json({"ok": False, "error": str(e)}, 422)
         return self._json({"ok": False, "error": "无此接口"}, 404)
 
 

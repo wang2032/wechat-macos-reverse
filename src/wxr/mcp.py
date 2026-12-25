@@ -230,6 +230,28 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "wx_decode_media",
+        "min_profile": "readonly",
+        "description": (
+            "解密 WeChat 图片 .dat (V1/V2/经典 XOR) 并自动将 WXGF/WxAM 转为 PNG/JPEG/GIF，"
+            "或将 #!OPUS_RAW_V1 语音转为 WAV。action='decode' 执行解码，'inspect' 查看容器头部，'keys' 查看/刷新密钥。"
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["decode", "inspect", "keys"], "default": "decode"},
+                "path": {"type": "string", "description": "本地媒体路径（支持绝对路径或相对 msg/... 路径）"},
+                "data_b64": {"type": "string", "description": "可选：直接传入 Base64 媒体数据"},
+                "xor_key": {"type": "string", "description": "可选：手动指定 1 字节 XOR 密钥（如 ed）"},
+                "aes_key": {"type": "string", "description": "可选：手动指定 .dat V2 AES 密钥"},
+                "return_b64": {"type": "boolean", "description": "是否在响应里附带 output_b64", "default": False},
+                "refresh": {"type": "boolean", "description": "action='keys' 时是否向 live wxagent 强刷密钥", "default": False},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "wx_send_text",
         "min_profile": "assistant",
         "description": "发送文本消息给好友、群聊或 filehelper（免密钥直调内核）。建议先对未知目标或敏感场景传 dry=true。",
@@ -486,6 +508,30 @@ def execute_tool(cfg: McpConfig, name: str, args: dict[str, Any] | None) -> dict
                 query={"username": a.get("username"), "max_id": a.get("max_id", 0)},
             )
         return _http_call(cfg, "GET", "/api/sns/timeline", query={"max_id": a.get("max_id", 0)})
+
+    if name == "wx_decode_media":
+        act = a.get("action") or "decode"
+        if act == "keys":
+            return _http_call(cfg, "GET", "/api/media/keys", query={"refresh": 1 if a.get("refresh") else 0})
+        if act == "inspect":
+            return _http_call(
+                cfg,
+                "POST",
+                "/api/media/inspect",
+                body={"path": a.get("path") or "", "data_b64": a.get("data_b64") or ""},
+            )
+        if act == "decode":
+            body: dict[str, Any] = {
+                "path": a.get("path") or "",
+                "data_b64": a.get("data_b64") or "",
+                "return_b64": bool(a.get("return_b64", False)),
+            }
+            if a.get("xor_key"):
+                body["xor_key"] = a["xor_key"]
+            if a.get("aes_key"):
+                body["aes_key"] = a["aes_key"]
+            return _http_call(cfg, "POST", "/api/media/decode", body=body)
+        raise ValueError(f"不支持的 media action: {act}")
 
     if name == "wx_send_text":
         chat = str(a.get("chat") or "").strip()

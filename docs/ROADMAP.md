@@ -13,7 +13,7 @@
 | **阶段 1：数据主权（只读离线）** | ✅ 已完成 | `wxhook.dylib` 抓主密钥、`wxq`/`wxdec` SQLCipher 解密查询、APFS 快照、`wxr` 全套 CLI / 导出 / HTML / AI 问答 / 日报 / 画像 / DSH & OpenClaw 集成 |
 | **阶段 2：本地收发通道（HTTP/SSE + 发送侧）** | ✅ 实机已通 | `wxr sendapi`（`:8779`）上线；`wxagent.dylib` 已完成 Route K（`CoSendTextMessage`）与 Qt 槽兜底，4.2.2 `build 270857` 实机注入 `core_live=true` |
 | **阶段 3：4.2.2 非协程 Raw-PB CGI 引擎与扩展接口** | ✅ 主体完成 | 落地 `SendCgiCore` + `RawPbCgiTask` 虚表桥接，免密钥打通 `/api/friends`、加删好友、群管理 8 接口、朋友圈 7 接口、拍一拍、撤回、视频号/公众号及 `/api/rawcgi` |
-| **阶段 4：免密钥实时推送与多媒体解密** | 🟡 实时推送已落地，多媒体待工具化 | **已完成 `newsync` 进程内拦截 + 免密钥 SSE + Webhook 异步推送**；`.dat` V2 图像解密、`MultiMediaDyn` 解码与图片/文件上传待封装 |
+| **阶段 4：免密钥实时推送与多媒体解密** | ✅ 核心完成 | **已完成 `newsync` 进程内拦截 + Webhook + `:8779` 多媒体解密转码（`.dat` V1/V2/XOR + `MultiMediaDyn` WXGF/Opus）**；图片/文件上传发送待补全 |
 
 图例：✅ 稳定可用　🟡 代码已就绪，依赖运行态验证/本地配置　🔬 底层算法/偏移已逆向，待封装　❌ 暂未逆向/未规划
 
@@ -64,9 +64,9 @@
 
 | 领域 | 已提取能力 / 入口 | 当前缺口 |
 |---|---|---|
-| **图片解密（`.dat` V2）** | 已还原 15B 头、`AccountContext` 1B XOR + 16B AES-128-ECB 密钥与拼接规则 | 尚未做成 `wxr` 解密工具与 `GET /api/media` |
-| **WxAM 动图 & 语音解码** | 已定位 `MultiMediaDyn.framework` 的 `_wxam_dec_wxam2pic_5` 与 `_VoiceOpus_Decode` | 尚未编写 ctypes/CLI 包装 |
-| **富媒体图片 / 附件发送** | 已定位 `CoSendAttachsMessage`、`uploadmsgimg`（`9`）、`sendappmsg`（`107`） | 需补齐 CDN 上传与附件向量构造 |
+| **图片解密（`.dat` V1/V2/XOR）** | ✅ 已完成 | 自愈解析 `dat_get_xor_key` / `dat_get_aes_key` + `CommonCrypto` AES-128-ECB + CLI `./wxr media` + `:8779` `/api/media/*` |
+| **WxAM 动图 & 语音解码** | ✅ 已完成 | 已封装 `Resources/MultiMediaDyn.framework` 的 `wxam_dec_wxam2pic_5` 与 `VoiceOpus_Decode` -> JPEG/PNG/GIF/WAV |
+| **富媒体图片 / 附件发送** | 🔬 待封装 | 已定位 `CoSendAttachsMessage`、`uploadmsgimg`（`9`）、`sendappmsg`（`107`），需补齐 CDN 上传与附件向量构造 |
 | **会话 UI 管理 Qt 槽** | `MarkSessionRead`、`TopSession`、`Hide`、`Delete`、`OnSelectedSession` | 仅静态定位，尚未接出业务端点 |
 
 ### 5. 边界与暂未实现（❌）

@@ -522,6 +522,48 @@ export const API_GROUPS = [
     ],
   },
   {
+    id: "media",
+    title: "媒体解密与转码",
+    endpoints: [
+      {
+        id: "media-keys",
+        method: "GET",
+        path: "/api/media/keys",
+        title: "获取/刷新 .dat V2 密钥",
+        proto: "dat_keys + disk_thumb",
+        keyless: true,
+        desc: "读取或从 wxagent 提取 .dat V2 XOR 与 AES 密钥，并检查 MultiMediaDyn 可用状态。",
+        query: [{ name: "refresh", default: "0", hint: "1 = 强制向运行中 wxagent 重新提取" }],
+      },
+      {
+        id: "media-decode",
+        method: "POST",
+        path: "/api/media/decode",
+        title: "解码 .dat / WXGF / Opus 语音",
+        proto: ".dat V2 + MultiMediaDyn",
+        keyless: true,
+        desc: "解密 .dat (V1/V2/XOR) 并自动转换 WXGF 图片或 Opus 语音为 PNG/JPEG/GIF/WAV。",
+        defaultBody: {
+          path: "",
+          decode_wxgf: true,
+          return_b64: false,
+        },
+      },
+      {
+        id: "media-inspect",
+        method: "POST",
+        path: "/api/media/inspect",
+        title: "探测媒体容器与尺寸",
+        proto: "header + wxam_dec_getWXGFInfo",
+        keyless: true,
+        desc: "只读探测 .dat 分段版本、推断 XOR 密钥以及 WXGF 宽高帧数。",
+        defaultBody: {
+          path: "",
+        },
+      },
+    ],
+  },
+  {
     id: "localdb",
     title: "本地 SQLite 历史读侧",
     endpoints: [

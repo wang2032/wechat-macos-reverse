@@ -898,8 +898,24 @@ while True:
 任意语言（Go / Rust / Node.js / Shell `socat`）也可直接连接 `$TMPDIR/wxagent.sock`：
 - **请求格式**（单行 JSON + `\n`）：`{"id":"<任意请求ID>","op":"<操作名>",...参数}\n`
 - **响应格式**（单行 JSON + `\n`）：`{"id":"<原ID>","ok":true,"code":0,"data":{...}}\n`
-- **支持的 `op` 枚举：**
-  `ping`、`status`、`locate`、`tree`、`log`、`resolve`、`hook`、`capture`、`send`、`key`、`friends`、`sync_hook`、`sync_poll`、`rawcgi`、`pat`、`revoke`、`search_contact`、`get_contact`、`verifyuser`、`del_contact`、`oplog`、`chatroom`、`sns_post`、`sns_comment`、`sns_op`、`sns_feed`、`finder_biz`。
+- **`op` 枚举：**
+  `ping`、`status`、`locate`、`tree`、`log`、`resolve`、`hook`、`capture`、`send`、`key`、`dat_keys`、`friends`、`sync_hook`、`sync_poll`、`rawcgi`、`pat`、`revoke`、`search_contact`、`get_contact`、`verifyuser`、`del_contact`、`oplog`、`chatroom`、`sns_post`、`sns_comment`、`sns_op`、`sns_feed`、`finder_biz`。
+
+---
+
+## 10.5 多媒体解密与转码（`.dat` V1/V2 · `WXGF` · `VoiceOpus`）
+
+支持零第三方依赖解密微信 4.x `.dat` 图片（V2 分段 AES-128-ECB + XOR、V1、经典单字节 XOR），并通过微信包内 `Resources/MultiMediaDyn.framework` 将 `WXGF`/`WxAM` 转为标准 `JPEG/PNG/GIF`，以及将 `#!OPUS_RAW_V1` 语音转为 `WAV`。
+
+- **`GET /api/media/keys`（可选 `?refresh=1`）** / **`POST /api/media/keys`**
+  - 提取、刷新或写入 `.dat` 加解密密钥（优先调 `wxagent` `dat_keys` 提取当前登录 `AccountContext` 密钥并缓存在 `~/.config/wxr/dat_keys.json`，支持从磁盘 `*_t.dat` 自动推断 `xor_key`）。
+- **`POST /api/media/inspect`**
+  - JSON Body：`{"path": "..."}` 或 `{"data_b64": "..."}` —— 只读检测容器版本（`dat_v2`/`dat_v1`/`dat_xor`/`plain`）、`aes_size`/`xor_size`、推断 `xor_key` 与 `WXGF` 宽高帧数。
+- **`POST /api/media/decode`**
+  - JSON Body：`{"path": "...", "decode_wxgf": true, "return_b64": false}`（或传 `"data_b64"`、`xor_key`、`aes_key`）。返回解码后的文件落盘路径 `output`、`format`、`mime` 与可选 `output_b64`。
+- **`GET /api/media/file?path=...`**
+  - 直接按二进制流返回解码后的图片或 `WAV` 音频（`image/jpeg`、`image/png`、`image/gif`、`audio/wav`）。
+- **CLI & MCP**：`./wxr media keys|inspect|decode|voice`，MCP 只读工具 `wx_decode_media`。
 
 ---
 

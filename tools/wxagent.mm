@@ -2243,6 +2243,72 @@ static NewsyncHookInfo resolve_newsync_hook(void) {
     return info;
 }
 
+struct MediaInfo {
+    uint64_t dat_get_xor_key;
+    uint64_t dat_get_aes_key;
+    uint64_t has_cache_fn;
+    uint64_t v2_hdr_fn;
+    bool ok;
+    char err[128];
+};
+
+static MediaInfo resolve_media_info(void) {
+    static MediaInfo cached = {};
+    static bool done = false;
+    if (done) return cached;
+    done = true;
+
+    MediaInfo &info = cached;
+    Seg *tx = NULL;
+    for (int i = 0; i < g_nseg; i++) if (g_seg[i].is_text) { tx = &g_seg[i]; break; }
+    if (!tx) { snprintf(info.err, sizeof info.err, "missing __text"); return info; }
+    const uint32_t *insns = (const uint32_t *)(g_live ? (const void *)(uintptr_t)tx->va : (const void *)(g_file + tx->off));
+    size_t n_ins = (size_t)((g_live ? tx->size : clamp_size(tx->off, tx->size)) / 4);
+
+    // 1) Find fallback AES key cstring "cfcd208495d565ef66e7dff9f98764da" -> dat_get_aes_key
+    uint64_t fb_str = find_cstring_va("cfcd208495d565ef66e7dff9f98764da");
+    if (!fb_str) { snprintf(info.err, sizeof info.err, "fallback aes key string not found"); return info; }
+    for (size_t k = 0; k < n_ins; k++) {
+        if (fast_adrp_add(insns, k, n_ins, tx->va) != fb_str) continue;
+        uint64_t fn = find_func_start(tx->va + (uint64_t)k * 4, insns, tx->va);
+        if (fn && in_text(fn)) {
+            info.dat_get_aes_key = fn;
+            break;
+        }
+    }
+    if (!info.dat_get_aes_key) { snprintf(info.err, sizeof info.err, "dat_get_aes_key not found"); return info; }
+
+    size_t a_idx = (size_t)((info.dat_get_aes_key - tx->va) / 4);
+    size_t a_lim = a_idx + 40 < n_ins ? a_idx + 40 : n_ins;
+    for (size_t j = a_idx; j < a_lim; j++) {
+        uint64_t b = fast_bl_target(insns, j, tx->va);
+        if (b && in_text(b)) { info.has_cache_fn = b; break; }
+    }
+
+    // 2) Scan backward within 400 insns before dat_get_aes_key for dat_get_xor_key
+    //    (preceded by V2 header builder containing MOVK W?, #0x3256, LSL #16)
+    size_t scan_lo = a_idx > 400 ? a_idx - 400 : 0;
+    for (size_t j = scan_lo; j < a_idx; j++) {
+        if ((insns[j] & 0xFFFFFFE0u) == 0x72A64AC0u) {
+            info.v2_hdr_fn = find_func_start(tx->va + (uint64_t)j * 4, insns, tx->va);
+        }
+    }
+    size_t xor_search_start = info.v2_hdr_fn ? (size_t)((info.v2_hdr_fn - tx->va) / 4) : scan_lo;
+    for (size_t j = a_idx - 1; j > xor_search_start; j--) {
+        uint64_t b = fast_bl_target(insns, j, tx->va);
+        if (info.has_cache_fn && b == info.has_cache_fn) {
+            uint64_t fn = find_func_start(tx->va + (uint64_t)j * 4, insns, tx->va);
+            if (fn && fn < info.dat_get_aes_key && (!info.v2_hdr_fn || fn > info.v2_hdr_fn)) {
+                info.dat_get_xor_key = fn;
+                break;
+            }
+        }
+    }
+    info.ok = (info.dat_get_aes_key != 0 && info.dat_get_xor_key != 0);
+    if (!info.ok && info.dat_get_aes_key) snprintf(info.err, sizeof info.err, "dat_get_xor_key not found");
+    return info;
+}
+
 #ifndef WXAGENT_CLI
 struct SyncMsgRow {
     uint64_t seq;
@@ -2708,6 +2774,42 @@ static int op_sync_poll(const char *js, char *data, int n, int *code) {
     }
     if (k < n - 4) k += snprintf(data + k, (size_t)(n - k), "]}");
     return k;
+}
+
+static int op_dat_keys(const char *js, char *data, int n, int *code) {
+    (void)js;
+    MediaInfo mi = resolve_media_info();
+    if (!mi.ok) {
+        *code = 5;
+        return snprintf(data, n, "{\"error\":\"%s\",\"xor_fn\":\"0x%llx\",\"aes_fn\":\"0x%llx\"}",
+                        mi.err[0] ? mi.err : "media resolver failed",
+                        (unsigned long long)mi.dat_get_xor_key,
+                        (unsigned long long)mi.dat_get_aes_key);
+    }
+    __block uint8_t xor_key = 0;
+    __block std::string aes_key;
+    __block bool ran_ok = false;
+    bool ran = on_main(^{
+        using GetXorFn = uint8_t (*)(void);
+        using GetAesFn = std::string (*)(int);
+        xor_key = ((GetXorFn)(uintptr_t)mi.dat_get_xor_key)();
+        aes_key = ((GetAesFn)(uintptr_t)mi.dat_get_aes_key)(2);
+        ran_ok = true;
+    });
+    if (!ran || !ran_ok) {
+        *code = 3;
+        return snprintf(data, n, "{\"error\":\"main queue timeout\"}");
+    }
+    std::string aes16 = aes_key.size() >= 16 ? aes_key.substr(0, 16) : aes_key;
+    char esc_aes[256] = {0}, esc_a16[128] = {0};
+    jesc(aes_key.c_str(), esc_aes, sizeof esc_aes);
+    jesc(aes16.c_str(), esc_a16, sizeof esc_a16);
+    *code = 0;
+    return snprintf(data, n,
+        "{\"xor_key\":%u,\"xor_hex\":\"%02x\",\"aes_key\":\"%s\",\"aes_key16\":\"%s\","
+        "\"dat_get_xor_key\":\"0x%llx\",\"dat_get_aes_key\":\"0x%llx\"}",
+        (unsigned)xor_key, (unsigned)xor_key, esc_aes, esc_a16,
+        (unsigned long long)mi.dat_get_xor_key, (unsigned long long)mi.dat_get_aes_key);
 }
 #endif
 
@@ -5461,6 +5563,9 @@ static void handle(const char *line, char *out, int outn) {
     } else if (!strcmp(op, "sync_poll")) {
         op_sync_poll(line, data, dn, &code);
         ok = (code == 0);
+    } else if (!strcmp(op, "dat_keys")) {
+        op_dat_keys(line, data, dn, &code);
+        ok = (code == 0);
 #endif
     } else if (!strcmp(op, "snap")) {
         __block NSString *path = nil;
@@ -5987,6 +6092,17 @@ int main(int argc, char **argv) {
                    (unsigned long long)ni.buf2resp);
         } else {
             printf("[WARN] NewsyncHook: %s\n", ni.err);
+        }
+        MediaInfo mi = resolve_media_info();
+        if (mi.ok) {
+            printf("[ OK ] MediaInfo (.dat Keys)\n");
+            printf("       dat_get_xor_key=0x%llx dat_get_aes_key=0x%llx v2_hdr=0x%llx\n",
+                   (unsigned long long)mi.dat_get_xor_key,
+                   (unsigned long long)mi.dat_get_aes_key,
+                   (unsigned long long)mi.v2_hdr_fn);
+        } else {
+            printf("[WARN] MediaInfo: %s (xor=0x%llx aes=0x%llx)\n",
+                   mi.err, (unsigned long long)mi.dat_get_xor_key, (unsigned long long)mi.dat_get_aes_key);
         }
     }
     (void)bad;
