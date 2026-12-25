@@ -73,6 +73,8 @@ _MEDIA_MIME = {
     "tiff": "image/tiff",
     "wxgf": "application/octet-stream",
     "wav": "audio/wav",
+    "mp4": "video/mp4",
+    "heic": "image/heic",
     "opus": "audio/ogg",
     "silk": "application/octet-stream",
     "amr": "audio/amr",
@@ -1029,20 +1031,37 @@ class H(BaseHTTPRequestHandler):
                 return self._json({"ok": True, **keys})
             except M.MediaError as e:
                 return self._json({"ok": False, "error": str(e)}, 400)
+        if path == "/api/media/lookup":
+            from . import media as M
+            md5 = (qs.get("md5") or "").strip()
+            if not md5:
+                return self._json({"ok": False, "error": "缺 md5"}, 400)
+            try:
+                return self._json({"ok": True, **M.lookup_media_by_md5(md5, kind=(qs.get("kind") or None))})
+            except M.MediaError as e:
+                return self._json({"ok": False, "error": str(e)}, 404)
         if path == "/api/media/file":
             from . import media as M
             mpath = qs.get("path", "").strip()
-            if not mpath:
-                return self._json({"ok": False, "error": "缺 path"}, 400)
+            md5 = qs.get("md5", "").strip()
+            svr_id = qs.get("svr_id", "").strip()
+            if not mpath and not md5 and not svr_id:
+                return self._json({"ok": False, "error": "缺 path / md5 / svr_id"}, 400)
             try:
-                raw_mode = qs.get("raw", "0") in ("1", "true", "yes")
-                out_bytes, meta = M.decode_file(
-                    mpath,
-                    xor_key=qs.get("xor_key") or None,
-                    aes_key=qs.get("aes_key") or None,
-                    decode_wxgf=not raw_mode,
-                    write_output=False,
-                )
+                if svr_id:
+                    out_bytes, meta = M.decode_voice_by_id(svr_id=int(svr_id), write_output=False)
+                else:
+                    if not mpath and md5:
+                        info = M.lookup_media_by_md5(md5, kind=(qs.get("kind") or None))
+                        mpath = info["path"]
+                    raw_mode = qs.get("raw", "0") in ("1", "true", "yes")
+                    out_bytes, meta = M.decode_file(
+                        mpath,
+                        xor_key=qs.get("xor_key") or None,
+                        aes_key=qs.get("aes_key") or None,
+                        decode_wxgf=not raw_mode,
+                        write_output=False,
+                    )
                 ctype = _MEDIA_MIME.get(meta.get("format") or "", "application/octet-stream")
                 self.send_response(200)
                 self.send_header("Content-Type", ctype)
@@ -1647,48 +1666,72 @@ class H(BaseHTTPRequestHandler):
                 return self._json({"ok": True, **info})
             except (M.MediaError, ValueError) as e:
                 return self._json({"ok": False, "error": str(e)}, 422)
+        if path == "/api/media/lookup":
+            from . import media as M
+            md5 = (body.get("md5") or "").strip()
+            if not md5:
+                return self._json({"ok": False, "error": "缺 md5"}, 400)
+            try:
+                return self._json({"ok": True, **M.lookup_media_by_md5(md5, kind=(body.get("kind") or None))})
+            except M.MediaError as e:
+                return self._json({"ok": False, "error": str(e)}, 404)
         if path == "/api/media/decode":
             from . import media as M
             mpath = (body.get("path") or "").strip()
+            md5 = (body.get("md5") or "").strip()
+            svr_id = body.get("svr_id")
             b64 = (body.get("data_b64") or "").strip()
-            if not mpath and not b64:
-                return self._json({"ok": False, "error": "缺 path 或 data_b64"}, 400)
+            if not mpath and not md5 and svr_id is None and not b64:
+                return self._json({"ok": False, "error": "缺 path / md5 / svr_id / data_b64"}, 400)
             try:
                 decode_wxgf = bool(body.get("decode_wxgf", True))
                 xor_k = body.get("xor_key")
                 aes_k = body.get("aes_key")
                 write_out = body.get("write_output")
                 out_path = body.get("out_path") or None
-                if mpath:
+                if svr_id is not None:
                     if write_out is None:
                         write_out = True
-                    out_bytes, meta = M.decode_file(
-                        mpath,
+                    out_bytes, meta = M.decode_voice_by_id(
+                        svr_id=int(svr_id),
                         out_path=out_path,
-                        xor_key=xor_k if xor_k != "" else None,
-                        aes_key=aes_k or None,
-                        decode_wxgf=decode_wxgf,
                         write_output=bool(write_out),
                     )
                     ret_b64 = bool(body.get("return_b64", False))
                 else:
-                    raw = base64.b64decode(b64)
-                    out_bytes, meta = M.decode_media_bytes(
-                        raw,
-                        xor_key=xor_k if xor_k != "" else None,
-                        aes_key=aes_k or None,
-                        decode_wxgf=decode_wxgf,
-                    )
-                    meta["input_size"] = len(raw)
-                    meta["output_size"] = len(out_bytes)
-                    meta["sha256"] = hashlib.sha256(out_bytes).hexdigest()
-                    if write_out or out_path:
-                        ext = M._EXT_MAP.get(meta.get("format") or "", ".bin")
-                        dst = pathlib.Path(os.path.expanduser(str(out_path))) if out_path else M.cache_dir() / f"{meta['sha256'][:16]}{ext}"
-                        dst.parent.mkdir(parents=True, exist_ok=True)
-                        dst.write_bytes(out_bytes)
-                        meta["output"] = str(dst)
-                    ret_b64 = bool(body.get("return_b64", True))
+                    if not mpath and md5:
+                        info = M.lookup_media_by_md5(md5, kind=(body.get("kind") or None))
+                        mpath = info["path"]
+                    if mpath:
+                        if write_out is None:
+                            write_out = True
+                        out_bytes, meta = M.decode_file(
+                            mpath,
+                            out_path=out_path,
+                            xor_key=xor_k if xor_k != "" else None,
+                            aes_key=aes_k or None,
+                            decode_wxgf=decode_wxgf,
+                            write_output=bool(write_out),
+                        )
+                        ret_b64 = bool(body.get("return_b64", False))
+                    else:
+                        raw = base64.b64decode(b64)
+                        out_bytes, meta = M.decode_media_bytes(
+                            raw,
+                            xor_key=xor_k if xor_k != "" else None,
+                            aes_key=aes_k or None,
+                            decode_wxgf=decode_wxgf,
+                        )
+                        meta["input_size"] = len(raw)
+                        meta["output_size"] = len(out_bytes)
+                        meta["sha256"] = hashlib.sha256(out_bytes).hexdigest()
+                        if write_out or out_path:
+                            ext = M._EXT_MAP.get(meta.get("format") or "", ".bin")
+                            dst = pathlib.Path(os.path.expanduser(str(out_path))) if out_path else M.cache_dir() / f"{meta['sha256'][:16]}{ext}"
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            dst.write_bytes(out_bytes)
+                            meta["output"] = str(dst)
+                        ret_b64 = bool(body.get("return_b64", True))
                 meta["mime"] = _MEDIA_MIME.get(meta.get("format") or "", "application/octet-stream")
                 if ret_b64:
                     meta["output_b64"] = base64.b64encode(out_bytes).decode("ascii")

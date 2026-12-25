@@ -233,15 +233,19 @@ TOOLS: list[dict[str, Any]] = [
         "name": "wx_decode_media",
         "min_profile": "readonly",
         "description": (
-            "解密 WeChat 图片 .dat (V1/V2/经典 XOR) 并自动将 WXGF/WxAM 转为 PNG/JPEG/GIF，"
-            "或将 #!OPUS_RAW_V1 语音转为 WAV。action='decode' 执行解码，'inspect' 查看容器头部，'keys' 查看/刷新密钥。"
+            "解密或定位微信图片/语音/视频附件：支持 .dat (V1/V2/XOR)、WXGF→PNG/JPEG/GIF、"
+            "#!SILK_V3 / #!OPUS_RAW_V1 语音→WAV（可按 svr_id 查 media_*.db）、以及按 md5 定位视频 .mp4 与文件。"
+            "action 支持 decode / inspect / lookup / keys。"
         ),
         "annotations": {"readOnlyHint": True, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["decode", "inspect", "keys"], "default": "decode"},
+                "action": {"type": "string", "enum": ["decode", "inspect", "lookup", "keys"], "default": "decode"},
                 "path": {"type": "string", "description": "本地媒体路径（支持绝对路径或相对 msg/... 路径）"},
+                "md5": {"type": "string", "description": "可选：按媒体 MD5 查 hardlink.db 定位图片/视频/文件"},
+                "svr_id": {"type": "integer", "description": "可选：语音消息 64 位 svr_id（自动从 media_*.db 提取 SILK 解码）"},
+                "kind": {"type": "string", "enum": ["image", "video", "file"], "description": "按 md5 查找时可选限定类别"},
                 "data_b64": {"type": "string", "description": "可选：直接传入 Base64 媒体数据"},
                 "xor_key": {"type": "string", "description": "可选：手动指定 1 字节 XOR 密钥（如 ed）"},
                 "aes_key": {"type": "string", "description": "可选：手动指定 .dat V2 AES 密钥"},
@@ -513,6 +517,11 @@ def execute_tool(cfg: McpConfig, name: str, args: dict[str, Any] | None) -> dict
         act = a.get("action") or "decode"
         if act == "keys":
             return _http_call(cfg, "GET", "/api/media/keys", query={"refresh": 1 if a.get("refresh") else 0})
+        if act == "lookup":
+            q: dict[str, Any] = {"md5": a.get("md5") or ""}
+            if a.get("kind"):
+                q["kind"] = a["kind"]
+            return _http_call(cfg, "GET", "/api/media/lookup", query=q)
         if act == "inspect":
             return _http_call(
                 cfg,
@@ -526,6 +535,12 @@ def execute_tool(cfg: McpConfig, name: str, args: dict[str, Any] | None) -> dict
                 "data_b64": a.get("data_b64") or "",
                 "return_b64": bool(a.get("return_b64", False)),
             }
+            if a.get("md5"):
+                body["md5"] = a["md5"]
+            if a.get("kind"):
+                body["kind"] = a["kind"]
+            if a.get("svr_id") is not None:
+                body["svr_id"] = int(a["svr_id"])
             if a.get("xor_key"):
                 body["xor_key"] = a["xor_key"]
             if a.get("aes_key"):

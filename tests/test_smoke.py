@@ -960,6 +960,15 @@ class MediaCase(unittest.TestCase):
         self.assertEqual(wmeta["sample_rate"], 24000)
         self.assertGreater(wmeta["pcm_bytes"], 0)
 
+        # Also verify self-healing SKP_Silk_SDK resolver inside MultiMediaDyn
+        silk_fns = media.resolve_silk_functions()
+        self.assertGreater(silk_fns["get_size_off"], 0)
+        self.assertGreater(silk_fns["init_off"], 0)
+        self.assertGreater(silk_fns["decode_off"], 0)
+        sz = ctypes.c_int(0)
+        self.assertEqual(silk_fns["get_size"](ctypes.byref(sz)), 0)
+        self.assertGreater(sz.value, 4096)
+
     def test_sendapi_media_endpoints_and_mcp_tool(self):
         import base64 as _b64
         import json as _j
@@ -1034,6 +1043,11 @@ class MediaCase(unittest.TestCase):
                 _, cli_meta = media.decode_file(str(dat_path), out_path=out_path)
                 self.assertEqual(cli_meta["format"], "jpeg")
                 self.assertEqual(out_path.read_bytes(), fake_jpg)
+
+                # Lookup missing parameter returns 400
+                with self.assertRaises(_u.HTTPError) as ctx_err:
+                    _u.urlopen(f"{base}/api/media/lookup", timeout=5)
+                self.assertEqual(ctx_err.exception.code, 400)
             finally:
                 srv.shutdown()
                 srv.server_close()

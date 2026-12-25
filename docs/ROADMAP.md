@@ -65,7 +65,7 @@
 | 领域 | 已提取能力 / 入口 | 当前缺口 |
 |---|---|---|
 | **图片解密（`.dat` V1/V2/XOR）** | ✅ 已完成 | 自愈解析 `dat_get_xor_key` / `dat_get_aes_key` + `CommonCrypto` AES-128-ECB + CLI `./wxr media` + `:8779` `/api/media/*` |
-| **WxAM 动图 & 语音解码** | ✅ 已完成 | 已封装 `Resources/MultiMediaDyn.framework` 的 `wxam_dec_wxam2pic_5` 与 `VoiceOpus_Decode` -> JPEG/PNG/GIF/WAV |
+| **WxAM 动图 & 语音/视频附件** | ✅ 已完成 | 自愈解析 `MultiMediaDyn` 的 `wxam_dec_wxam2pic_5`、`SKP_Silk_SDK_Decode` (`#!SILK_V3`) 与 `VoiceOpus_Decode` 转 PNG/JPEG/GIF/WAV，并支持 `media_*.db` 语音与 `hardlink.db` 视频/文件定位 |
 | **富媒体图片 / 附件发送** | 🔬 待封装 | 已定位 `CoSendAttachsMessage`、`uploadmsgimg`（`9`）、`sendappmsg`（`107`），需补齐 CDN 上传与附件向量构造 |
 | **会话 UI 管理 Qt 槽** | `MarkSessionRead`、`TopSession`、`Hide`、`Delete`、`OnSelectedSession` | 仅静态定位，尚未接出业务端点 |
 

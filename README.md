@@ -30,7 +30,7 @@
 | 协议层好友 / 群管理 / 互动 | ✅ | `wxr sendapi`（免密钥）：`/api/friends`、加删友、建群/拉踢/公告、拍一拍、撤回 |
 | 朋友圈读写与互动（SNS） | ✅ | `wxr sendapi`（免密钥）：发动态/点赞/评论/删评/拉流；`wxr html` 本地导出 |
 | 视频号 / 公众号 / Raw-PB 透传 | ✅ | `wxr sendapi`：`/api/finder/call`、`/api/biz/appmsg`、`/api/rawcgi` |
-| 解图片 / 语音 / 视频附件 | 🟡 | 4.2.2 `.dat` V2 算法与解码入口已逆向，待工具化（见 [`PRIVATE_INTERFACES.md`](docs/PRIVATE_INTERFACES.md)） |
+| 解图片 / 语音 / 视频附件 | ✅ | `./wxr media` + `:8779 /api/media/*` + MCP `wx_decode_media`：`.dat` V1/V2/XOR + `WXGF` 转图、`SILK_V3`/`Opus` 转 `WAV`（含 `media_*.db`）、`hardlink.db` 定位 `.mp4`/文件 |
 | 红包 / 转账（`mmpay-bin`） | ❌ | 仅静态记录路由边界，不实现支付绕过 |
 
 功能细节与逐条用法：[`docs/FEATURES.md`](docs/FEATURES.md)、[`docs/USAGE.md`](docs/USAGE.md)。

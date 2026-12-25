@@ -25,6 +25,7 @@ import os
 import pathlib
 import struct
 import sys
+import tempfile
 import wave
 from typing import Any
 
@@ -41,6 +42,26 @@ _K_CC_OPT_PKCS7_ECB = 0x0001 | 0x0002  # kCCOptionPKCS7Padding | kCCOptionECBMod
 
 _COMMON_CRYPTO = None
 _MULTIMEDIA_DYN = None
+_SILK_FNS: dict[str, Any] | None = None
+
+
+class _SilkDecControl(ctypes.Structure):
+    _fields_ = [
+        ("API_sampleRate", ctypes.c_int32),
+        ("frameSize", ctypes.c_int32),
+        ("framesPerPacket", ctypes.c_int32),
+        ("moreInternalDecoderFrames", ctypes.c_int32),
+        ("inBandFECOffset", ctypes.c_int32),
+    ]
+
+
+class _DlInfo(ctypes.Structure):
+    _fields_ = [
+        ("dli_fname", ctypes.c_char_p),
+        ("dli_fbase", ctypes.c_void_p),
+        ("dli_sname", ctypes.c_char_p),
+        ("dli_saddr", ctypes.c_void_p),
+    ]
 
 
 class MediaError(RuntimeError):
@@ -312,7 +333,237 @@ def pcm_to_wav(pcm: bytes, *, sample_rate: int = 24000, channels: int = 1) -> by
 def voice_opus_to_wav(data: bytes) -> tuple[bytes, dict[str, Any]]:
     pcm, meta = voice_opus_to_pcm(data)
     wav = pcm_to_wav(pcm, sample_rate=meta["sample_rate"], channels=meta["channels"])
-    return wav, {**meta, "format": "wav", "bytes": len(wav)}
+    return wav, {**meta, "format": "wav", "codec": "opus", "bytes": len(wav)}
+
+
+# ---------------------------------------------------------------- MultiMediaDyn SILK_V3 自愈解码
+
+
+def _find_arm64_slice_and_sections(raw: bytes) -> tuple[int, tuple[int, int, int], tuple[int, int, int]]:
+    magic = struct.unpack_from(">I", raw, 0)[0]
+    off, sz = 0, len(raw)
+    if magic == 0xCAFEBABE:
+        nfat = struct.unpack_from(">I", raw, 4)[0]
+        for i in range(nfat):
+            cpu, _, o, s, _ = struct.unpack_from(">IIIII", raw, 8 + i * 20)
+            if cpu == 0x0100000C:
+                off, sz = o, s
+                break
+    buf = memoryview(raw)[off : off + sz]
+    ncmds = struct.unpack_from("<I", buf, 16)[0]
+    pos = 32
+    text_sec = None
+    cstr_sec = None
+    for _ in range(ncmds):
+        cmd, cmdsz = struct.unpack_from("<II", buf, pos)
+        if cmd == 0x19:
+            seg = bytes(buf[pos + 8 : pos + 24]).split(b"\x00", 1)[0].decode("ascii", "ignore")
+            nsects = struct.unpack_from("<I", buf, pos + 64)[0]
+            sp = pos + 72
+            for _ in range(nsects):
+                sn = bytes(buf[sp : sp + 16]).split(b"\x00", 1)[0].decode("ascii", "ignore")
+                sva, ssz, sfoff = struct.unpack_from("<QQI", buf, sp + 32)
+                if seg == "__TEXT" and sn == "__text":
+                    text_sec = (sva, ssz, sfoff)
+                elif seg == "__TEXT" and sn == "__cstring":
+                    cstr_sec = (sva, ssz, sfoff)
+                sp += 80
+        pos += cmdsz
+    if not text_sec or not cstr_sec:
+        raise MediaError("MultiMediaDyn 缺少 __text 或 __cstring 段")
+    return off, text_sec, cstr_sec
+
+
+def _decode_adrp_add(words, i: int, va: int) -> int | None:
+    insn = words[i]
+    if (insn & 0x9F000000) != 0x90000000 or i + 1 >= len(words):
+        return None
+    immlo, immhi = (insn >> 29) & 3, (insn >> 5) & 0x7FFFF
+    imm = (immhi << 2) | immlo
+    if imm & (1 << 20):
+        imm -= 1 << 21
+    page = (va & ~0xFFF) + (imm << 12)
+    rd = insn & 0x1F
+    nxt = words[i + 1]
+    if (nxt & 0xFF800000) != 0x91000000 or ((nxt >> 5) & 0x1F) != rd:
+        return None
+    add_imm = (nxt >> 10) & 0xFFF
+    if nxt & (1 << 22):
+        add_imm <<= 12
+    return page + add_imm
+
+
+def _decode_bl(insn: int, va: int) -> int | None:
+    if (insn & 0xFC000000) != 0x94000000:
+        return None
+    imm = insn & 0x03FFFFFF
+    if imm & 0x02000000:
+        imm -= 0x04000000
+    return va + (imm << 2)
+
+
+def resolve_silk_functions() -> dict[str, Any]:
+    """从 MultiMediaDyn 自愈解析未导出符号 SKP_Silk_SDK_Get_Decoder_Size / InitDecoder / Decode。"""
+    global _SILK_FNS
+    if _SILK_FNS is not None:
+        return _SILK_FNS
+    lib = _load_multimedia_dyn()
+    path = multimedia_dylib_path()
+    assert path is not None
+    raw = path.read_bytes()
+    slice_off, (t_va, t_sz, t_foff), (c_va, c_sz, c_foff) = _find_arm64_slice_and_sections(raw)
+    cs = raw[slice_off + c_foff : slice_off + c_foff + c_sz]
+
+    init_s = b"Jbm3, SilkDecoder2_Init."
+    dec_s = b"Jbm3, SilkDecoder2, ret:%d, nb_decode_samples:%d, frame_size:%d."
+    p_init = cs.find(init_s)
+    p_dec = cs.find(dec_s)
+    if p_init < 0 or p_dec < 0:
+        raise MediaError("在 MultiMediaDyn 中未找到 SilkDecoder2 特征串")
+    va_init = c_va + p_init
+    va_dec = c_va + p_dec
+
+    words = struct.unpack_from(f"<{t_sz // 4}I", raw, slice_off + t_foff)
+    off_get_sz = off_init = off_decode = 0
+    for i in range(len(words)):
+        va = t_va + i * 4
+        tgt = _decode_adrp_add(words, i, va)
+        if tgt == va_init and not off_init:
+            # Init 前 20 条指令依次调用 Get_Decoder_Size -> malloc -> InitDecoder
+            bls = []
+            for j in range(max(0, i - 20), i):
+                b = _decode_bl(words[j], t_va + j * 4)
+                if b and t_va <= b < t_va + t_sz:
+                    bls.append(b)
+            if len(bls) >= 2:
+                off_get_sz, off_init = bls[-2], bls[-1]
+        elif tgt == va_dec and not off_decode:
+            # 日志块 (e.g. 0xa22198) 前会有 cbnz/b.ne 跳入，紧贴该分支之前调用的 BL 即 SKP_Silk_SDK_Decode
+            block_start = max(0, i - 16)
+            found_cbnz_bl = 0
+            # 查找区间 [i-60 .. i] 内以 cbnz/cbz/b.ne 跳向 [i-14 .. i] 的 BL
+            for k in range(i - 1, max(0, i - 60), -1):
+                ins = words[k]
+                # CBNZ W0, rel19 -> (ins & 0xFF00001F) == 0x35000000
+                if (ins & 0xFF00001F) == 0x35000000:
+                    rel = (ins >> 5) & 0x7FFFF
+                    if rel & 0x40000:
+                        rel -= 0x80000
+                    dest_idx = k + rel
+                    if block_start <= dest_idx <= i:
+                        for j in range(k - 1, max(0, k - 6), -1):
+                            b = _decode_bl(words[j], t_va + j * 4)
+                            if b and t_va <= b < t_va + t_sz:
+                                found_cbnz_bl = b
+                                break
+                        if found_cbnz_bl:
+                            break
+            if found_cbnz_bl:
+                off_decode = found_cbnz_bl
+        if off_get_sz and off_init and off_decode:
+            break
+
+    if not (off_get_sz and off_init and off_decode):
+        raise MediaError("未能完整解析 MultiMediaDyn SKP_Silk_SDK 解码函数")
+
+    libc = ctypes.CDLL(None)
+    libc.dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(_DlInfo)]
+    libc.dladdr.restype = ctypes.c_int
+    dl = _DlInfo()
+    sym_addr = ctypes.cast(lib.VoiceOpus_Create, ctypes.c_void_p).value
+    if not libc.dladdr(sym_addr, ctypes.byref(dl)) or not dl.dli_fbase:
+        raise MediaError("dladdr 解析 MultiMediaDyn 运行时基址失败")
+    base = int(dl.dli_fbase)
+
+    _SILK_FNS = {
+        "base": base,
+        "get_size_off": off_get_sz,
+        "init_off": off_init,
+        "decode_off": off_decode,
+        "get_size": ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ctypes.c_int))(base + off_get_sz),
+        "init": ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)(base + off_init),
+        "decode": ctypes.CFUNCTYPE(
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int16),
+        )(base + off_decode),
+    }
+    return _SILK_FNS
+
+
+def voice_silk_to_pcm(data: bytes, *, sample_rate: int = 24000) -> tuple[bytes, dict[str, int]]:
+    """解码 WeChat / 微信 `#!SILK_V3`（或 `\\x02#!SILK_V3`）语音流为 16-bit LE PCM。"""
+    marker = b"#!SILK_V3"
+    idx = data.find(marker)
+    if idx < 0 or idx > 4:
+        raise MediaError("不是有效的 #!SILK_V3 语音数据")
+    fns = resolve_silk_functions()
+    sz = ctypes.c_int(0)
+    if fns["get_size"](ctypes.byref(sz)) != 0 or sz.value <= 0:
+        raise MediaError("SKP_Silk_SDK_Get_Decoder_Size 失败")
+    state = ctypes.create_string_buffer(sz.value)
+    if fns["init"](state) != 0:
+        raise MediaError("SKP_Silk_SDK_InitDecoder 失败")
+
+    ctrl = _SilkDecControl(API_sampleRate=int(sample_rate))
+    max_frame_samples = max(960, int(sample_rate) // 50)
+    out_buf = (ctypes.c_int16 * (max_frame_samples * 5))()
+    n_out = ctypes.c_int16(0)
+
+    pos = idx + len(marker)
+    chunks: list[bytes] = []
+    frames = 0
+    while pos + 2 <= len(data):
+        nbytes = struct.unpack_from("<h", data, pos)[0]
+        pos += 2
+        if nbytes <= 0:  # -1 结束标记或静音终止
+            break
+        if pos + nbytes > len(data):
+            break
+        pkt = data[pos : pos + nbytes]
+        pos += nbytes
+        while True:
+            rc = fns["decode"](state, ctypes.byref(ctrl), 0, pkt, nbytes, out_buf, ctypes.byref(n_out))
+            if rc != 0:
+                raise MediaError(f"SKP_Silk_SDK_Decode 失败 (rc={rc}, frame={frames})")
+            if n_out.value > 0:
+                chunks.append(ctypes.string_at(out_buf, int(n_out.value) * 2))
+            frames += 1
+            if ctrl.moreInternalDecoderFrames == 0:
+                break
+
+    pcm = b"".join(chunks)
+    if not pcm:
+        raise MediaError("SILK 语音解码结果为空")
+    duration_ms = int(round(len(pcm) * 1000.0 / (sample_rate * 2)))
+    return pcm, {
+        "sample_rate": int(sample_rate),
+        "channels": 1,
+        "frames": frames,
+        "pcm_bytes": len(pcm),
+        "duration_ms": duration_ms,
+    }
+
+
+def voice_silk_to_wav(data: bytes, *, sample_rate: int = 24000) -> tuple[bytes, dict[str, Any]]:
+    pcm, meta = voice_silk_to_pcm(data, sample_rate=sample_rate)
+    wav = pcm_to_wav(pcm, sample_rate=meta["sample_rate"], channels=meta["channels"])
+    return wav, {**meta, "format": "wav", "codec": "silk_v3", "bytes": len(wav)}
+
+
+def voice_to_wav(data: bytes, *, sample_rate: int = 24000) -> tuple[bytes, dict[str, Any]]:
+    """自动识别 `#!SILK_V3`（含 `\\x02#!SILK_V3`）或 `#!OPUS_RAW_V1` 并转为标准 WAV。"""
+    fmt = detect_format(data)
+    if fmt == "silk" or b"#!SILK_V3" in data[:8]:
+        return voice_silk_to_wav(data, sample_rate=sample_rate)
+    if fmt == "opus":
+        return voice_opus_to_wav(data)
+    raise MediaError("无法识别的语音封装格式（仅支持 SILK_V3 与 OPUS_RAW_V1）")
 
 
 # ---------------------------------------------------------------- 格式识别 & XOR 推断
@@ -343,6 +594,8 @@ _EXT_MAP = {
     "tiff": ".tif",
     "wxgf": ".wxgf",
     "wav": ".wav",
+    "mp4": ".mp4",
+    "heic": ".heic",
     "opus": ".opus",
     "silk": ".silk",
     "amr": ".amr",
@@ -847,10 +1100,10 @@ def decode_media_bytes(
     decode_wxgf: bool = True,
     auto_keys: bool = True,
 ) -> tuple[bytes, dict[str, Any]]:
-    """统一解码入口：支持 Opus 语音 -> WAV、WXGF -> PNG/JPEG/GIF、.dat V1/V2/XOR -> 图片。"""
+    """统一解码入口：支持 SILK_V3 / Opus 语音 -> WAV、WXGF -> PNG/JPEG/GIF、.dat V1/V2/XOR -> 图片。"""
     fmt = detect_format(data)
-    if fmt == "opus":
-        return voice_opus_to_wav(data)
+    if fmt in ("opus", "silk") or b"#!SILK_V3" in data[:8]:
+        return voice_to_wav(data)
 
     xk = _parse_xor_key(xor_key)
     ak = aes_key
@@ -863,6 +1116,148 @@ def decode_media_bytes(
                 xk = keys.get("xor_key")
 
     return decode_dat_bytes(data, xor_key=xk, aes_key=ak, decode_wxgf=decode_wxgf)
+
+
+# ---------------------------------------------------------------- DB 媒体定位（hardlink / media_0.db）
+
+
+def lookup_media_by_md5(md5: str, *, kind: str | None = None, account: str | None = None) -> dict[str, Any]:
+    """根据媒体 MD5（图片 / 视频 / 文件）查 hardlink.db 定位本地文件与缩略图路径（需 wxr init）。"""
+    m = md5.strip().lower()
+    if not m:
+        raise MediaError("md5 不能为空")
+    from . import wx as _wx
+
+    key = _wx.my_key(account)
+    dd = _wx.dbdir(account)
+    acc_dir = _wx.account_dir(account)
+    hdb_src = dd / "hardlink/hardlink.db"
+    if not hdb_src.exists():
+        raise MediaError(f"找不到 hardlink.db: {hdb_src}")
+
+    tables = (
+        ("image", "image_hardlink_info_v4"),
+        ("video", "video_hardlink_info_v4"),
+        ("file", "file_hardlink_info_v4"),
+    )
+    if kind:
+        tables = tuple(t for t in tables if t[0] == kind)
+
+    with tempfile.TemporaryDirectory() as td:
+        snap = _wx.snapshot([hdb_src, hdb_src.with_name(hdb_src.name + "-wal"), hdb_src.with_name(hdb_src.name + "-shm")], td)
+        sdb = snap / hdb_src.name
+        dir_map = {int(r[0]): r[1] for r in _wx.q(sdb, "SELECT rowid, username FROM dir2id", key)}
+        sql_m = m.replace("'", "''")
+        for kname, tbl in tables:
+            rows = _wx.q(
+                sdb,
+                f"SELECT md5, type, file_name, file_size, modify_time, dir1, dir2 FROM {tbl} WHERE lower(md5)='{sql_m}' LIMIT 5",
+                key,
+            )
+            if not rows:
+                continue
+            r_md5, r_type, fn, fsz, mtime, d1, d2 = rows[0]
+            s1 = dir_map.get(int(d1), "") if str(d1).isdigit() else ""
+            s2 = dir_map.get(int(d2), "") if str(d2).isdigit() else ""
+            cands: list[pathlib.Path] = []
+            if kname == "image":
+                cands = [acc_dir / "msg/attach" / s1 / s2 / "Img" / fn, acc_dir / "msg/attach" / s2 / s1 / "Img" / fn]
+            elif kname == "video":
+                cands = [acc_dir / "msg/video" / s1 / fn, acc_dir / "msg/video" / s2 / fn]
+            else:
+                cands = [acc_dir / "msg/file" / s1 / fn, acc_dir / "msg/file" / s2 / fn]
+            found = next((c for c in cands if c.exists()), None)
+            if found is None:
+                hits = sorted((acc_dir / "msg").glob(f"**/{fn}"))
+                found = hits[0] if hits else cands[0]
+            out: dict[str, Any] = {
+                "md5": r_md5,
+                "kind": kname,
+                "type": int(r_type) if str(r_type).isdigit() else r_type,
+                "file_name": fn,
+                "file_size": int(fsz) if str(fsz).isdigit() else 0,
+                "modify_time": int(mtime) if str(mtime).isdigit() else 0,
+                "path": str(found),
+                "exists": found.exists(),
+            }
+            if kname == "video" and found.suffix.lower() == ".mp4":
+                thumb = found.with_name(found.stem + "_thumb.jpg")
+                if thumb.exists():
+                    out["thumb_path"] = str(thumb)
+            if kname == "image" and found.suffix.lower() == ".dat":
+                stem = found.stem[:-2] if found.stem.endswith(("_h", "_t")) else found.stem
+                for tag, cand_name in (("hd_path", f"{stem}_h.dat"), ("thumb_path", f"{stem}_t.dat"), ("std_path", f"{stem}.dat")):
+                    sib = found.with_name(cand_name)
+                    if sib.exists() and str(sib) != str(found):
+                        out[tag] = str(sib)
+            return out
+    raise MediaError(f"hardlink.db 未找到媒体 MD5: {md5}")
+
+
+def decode_voice_by_id(
+    *,
+    svr_id: int | str | None = None,
+    local_id: int | str | None = None,
+    chat_name_id: int | None = None,
+    account: str | None = None,
+    out_path: str | pathlib.Path | None = None,
+    write_output: bool = True,
+) -> tuple[bytes, dict[str, Any]]:
+    """从 `message/media_*.db` 的 `VoiceInfo` 提取指定语音消息并解码为 WAV。"""
+    if svr_id is None and local_id is None:
+        raise MediaError("需提供 svr_id 或 local_id")
+    from . import wx as _wx
+
+    key = _wx.my_key(account)
+    dd = _wx.dbdir(account)
+    media_dbs = sorted((dd / "message").glob("media_*.db"))
+    if not media_dbs:
+        raise MediaError(f"找不到 media_*.db: {dd / 'message'}")
+
+    conds = []
+    if svr_id is not None:
+        conds.append(f"svr_id={int(svr_id)}")
+    if local_id is not None:
+        conds.append(f"local_id={int(local_id)}")
+    if chat_name_id is not None:
+        conds.append(f"chat_name_id={int(chat_name_id)}")
+    where = " AND ".join(conds)
+
+    with tempfile.TemporaryDirectory() as td:
+        for mdb in media_dbs:
+            snap = _wx.snapshot([mdb, mdb.with_name(mdb.name + "-wal"), mdb.with_name(mdb.name + "-shm")], td)
+            sdb = snap / mdb.name
+            rows = _wx.q(
+                sdb,
+                f"SELECT chat_name_id, create_time, local_id, svr_id, hex(voice_data) FROM VoiceInfo WHERE {where} LIMIT 1",
+                key,
+            )
+            if not rows:
+                continue
+            cn_id, ctime, lid, sid, vhex = rows[0]
+            raw = bytes.fromhex(vhex)
+            wav, meta = voice_to_wav(raw)
+            meta.update({
+                "db": mdb.name,
+                "chat_name_id": int(cn_id),
+                "create_time": int(ctime),
+                "local_id": int(lid),
+                "svr_id": int(sid),
+                "input_size": len(raw),
+                "output_size": len(wav),
+                "sha256": hashlib.sha256(wav).hexdigest(),
+            })
+            if write_output:
+                dst = (
+                    pathlib.Path(os.path.expanduser(str(out_path)))
+                    if out_path
+                    else cache_dir() / f"voice_{sid}_{meta['sha256'][:10]}.wav"
+                )
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(wav)
+                meta["output"] = str(dst)
+            return wav, meta
+    raise MediaError(f"在 media_*.db 中未找到语音消息 ({where})")
 
 
 def decode_file(
@@ -925,10 +1320,16 @@ def main(argv: list[str] | None = None) -> int:
     p_dec.add_argument("--base64", action="store_true", help="在 JSON 中附带 output_b64")
     p_dec.add_argument("--no-write", action="store_true", help="不写磁盘文件")
 
-    p_vc = sub.add_parser("voice", help="解码 WeChat #!OPUS_RAW_V1 语音为 WAV")
-    p_vc.add_argument("file")
+    p_vc = sub.add_parser("voice", help="解码 WeChat SILK_V3 / OPUS 语音（支持文件或 --svr-id 查 DB）为 WAV")
+    p_vc.add_argument("file", nargs="?", help="语音文件路径")
+    p_vc.add_argument("--svr-id", type=int, help="从 media_*.db VoiceInfo 按 svr_id 提取并解码")
+    p_vc.add_argument("--local-id", type=int, help="从 media_*.db VoiceInfo 按 local_id 提取并解码")
     p_vc.add_argument("-o", "--out", help="输出 WAV 路径")
     p_vc.add_argument("--base64", action="store_true", help="在 JSON 中附带 output_b64")
+
+    p_lk = sub.add_parser("lookup", help="按 MD5 查 hardlink.db 定位图片 / 视频 / 文件附件")
+    p_lk.add_argument("md5")
+    p_lk.add_argument("--kind", choices=["image", "video", "file"])
 
     args = ap.parse_args(argv)
     try:
@@ -965,20 +1366,35 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(meta, ensure_ascii=False, indent=2))
             return 0
         if args.sub == "voice":
-            raw = resolve_input_path(args.file).read_bytes()
-            wav, meta = voice_opus_to_wav(raw)
-            dst = (
-                pathlib.Path(os.path.expanduser(args.out))
-                if args.out
-                else cache_dir() / f"{hashlib.sha256(wav).hexdigest()[:16]}.wav"
-            )
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(wav)
-            meta["input"] = str(resolve_input_path(args.file))
-            meta["output"] = str(dst)
+            if args.svr_id is not None or args.local_id is not None:
+                wav, meta = decode_voice_by_id(
+                    svr_id=args.svr_id,
+                    local_id=args.local_id,
+                    out_path=args.out,
+                    write_output=True,
+                )
+            elif args.file:
+                in_p = resolve_input_path(args.file)
+                raw = in_p.read_bytes()
+                wav, meta = voice_to_wav(raw)
+                dst = (
+                    pathlib.Path(os.path.expanduser(args.out))
+                    if args.out
+                    else cache_dir() / f"{hashlib.sha256(wav).hexdigest()[:16]}.wav"
+                )
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(wav)
+                meta["input"] = str(in_p)
+                meta["output"] = str(dst)
+            else:
+                raise MediaError("请提供语音文件路径，或传 --svr-id / --local-id")
             if args.base64:
                 meta["output_b64"] = base64.b64encode(wav).decode("ascii")
             print(json.dumps(meta, ensure_ascii=False, indent=2))
+            return 0
+        if args.sub == "lookup":
+            res = lookup_media_by_md5(args.md5, kind=args.kind)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
     except MediaError as e:
         print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False, indent=2), file=sys.stderr)
