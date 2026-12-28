@@ -16,14 +16,22 @@ concurrency:
 jobs:
   build-macos:
     name: Build HermesWX & Tools (arm64)
-    runs-on: macos-15
+    runs-on: macos-14
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Show toolchain versions
+      - name: Ensure Xcode 16+ (Swift 6.0) & show toolchain versions
         run: |
+          if ! swift --version | grep -qE "Swift version 6\."; then
+            LATEST_XCODE=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1)
+            if [ -n "$LATEST_XCODE" ]; then
+              echo "Selecting $LATEST_XCODE"
+              sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+            fi
+          fi
           sw_vers
           uname -m
           swift --version

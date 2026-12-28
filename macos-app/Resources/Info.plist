@@ -8,6 +8,8 @@
     <string>HermesWX</string>
     <key>CFBundleExecutable</key>
     <string>HermesWX</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.wxr.HermesWX</string>
     <key>CFBundleInfoDictionaryVersion</key>

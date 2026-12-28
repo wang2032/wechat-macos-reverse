@@ -26,6 +26,9 @@ rm -rf "$OUT_APP"
 mkdir -p "$OUT_APP/Contents/MacOS" "$OUT_APP/Contents/Resources"
 cp -f "$BIN_PATH" "$OUT_APP/Contents/MacOS/HermesWX"
 cp -f "$APP_ROOT/Resources/Info.plist" "$OUT_APP/Contents/Info.plist"
+if [ -f "$APP_ROOT/Resources/AppIcon.icns" ]; then
+  cp -f "$APP_ROOT/Resources/AppIcon.icns" "$OUT_APP/Contents/Resources/AppIcon.icns"
+fi
 chmod +x "$OUT_APP/Contents/MacOS/HermesWX"
 
 echo "==> Ad-hoc signing $OUT_APP..."
