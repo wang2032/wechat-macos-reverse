@@ -1,0 +1,102 @@
+name: macOS Build & Package
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-macos:
+    name: Build HermesWX & Tools (arm64)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain versions
+        run: |
+          sw_vers
+          uname -m
+          swift --version
+          xcodebuild -version
+          python3 --version
+
+      - name: Install native C dependencies (sqlcipher, openssl@3)
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install sqlcipher openssl@3
+
+      - name: Build native tools, dylibs, and wxprobe
+        run: |
+          make all
+          make build/wxprobe
+
+      - name: Run Python smoke tests
+        run: make test
+
+      - name: Build HermesWX.app
+        run: make app
+
+      - name: Package .zip, .dmg, and native tools tarball
+        run: |
+          rm -rf dist
+          mkdir -p dist/dmg_stage
+
+          # 1. App ZIP (preserves macOS code signature & resource forks)
+          ditto -c -k --sequesterRsrc --keepParent build/HermesWX.app dist/HermesWX-macos-arm64.zip
+
+          # 2. App DMG
+          cp -R build/HermesWX.app dist/dmg_stage/
+          ln -s /Applications dist/dmg_stage/Applications
+          hdiutil create \
+            -volname "HermesWX" \
+            -srcfolder dist/dmg_stage \
+            -ov \
+            -format UDZO \
+            dist/HermesWX-macos-arm64.dmg
+          rm -rf dist/dmg_stage
+
+          # 3. Native wxr tools & dylibs tarball
+          mkdir -p dist/tools_stage
+          cp build/wxagent.dylib build/wxprobe build/wxhook.dylib build/wxq build/wxdec build/wxsql tools/wxagent.entitlements dist/tools_stage/
+          tar -czf dist/wxr-tools-macos-arm64.tar.gz -C dist/tools_stage .
+          rm -rf dist/tools_stage
+
+          # 4. Checksums
+          (cd dist && shasum -a 256 HermesWX-macos-arm64.zip HermesWX-macos-arm64.dmg wxr-tools-macos-arm64.tar.gz > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: HermesWX-macos-arm64
+          path: |
+            dist/HermesWX-macos-arm64.zip
+            dist/HermesWX-macos-arm64.dmg
+            dist/wxr-tools-macos-arm64.tar.gz
+            dist/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/HermesWX-macos-arm64.dmg
+            dist/HermesWX-macos-arm64.zip
+            dist/wxr-tools-macos-arm64.tar.gz
+            dist/SHA256SUMS.txt
