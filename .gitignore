@@ -26,6 +26,7 @@ config.json
 bin/
 build/
 dist/
+macos-app/.build/
 .pytest_cache/
 .venv/
 *.egg-info/

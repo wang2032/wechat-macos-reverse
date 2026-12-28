@@ -2338,7 +2338,7 @@ static pthread_cond_t g_sync_cv = PTHREAD_COND_INITIALIZER;
 
 static void *g_sync_cgi_cli = nullptr;
 static void **g_sync_orig_cli_vt = nullptr;
-static void *g_sync_shadow_cli_vt[32] = {0};
+static void *g_sync_shadow_cli_vt[128] = {0};
 using CgiStartTaskFn = uint64_t (*)(void *, void *);
 static CgiStartTaskFn g_orig_cgi_start_task = nullptr;
 static std::atomic<bool> g_sync_hook_enabled{false};
@@ -2641,7 +2641,10 @@ static bool install_sync_hook(char *err, size_t errn) {
         }
         g_sync_cgi_cli = cgi_cli;
         g_sync_orig_cli_vt = cur_vt;
-        for (int i = 0; i < 32; i++) g_sync_shadow_cli_vt[i] = cur_vt[i];
+        int n_slots = 0;
+        while (n_slots < 128 && in_text((uint64_t)cur_vt[n_slots])) n_slots++;
+        if (n_slots < 8) n_slots = 64;
+        for (int i = 0; i < n_slots; i++) g_sync_shadow_cli_vt[i] = cur_vt[i];
         g_orig_cgi_start_task = (CgiStartTaskFn)cur_vt[5];
         g_sync_shadow_cli_vt[5] = (void *)hooked_cgi_start_task;
         *(void ***)cgi_cli = g_sync_shadow_cli_vt;
@@ -5712,6 +5715,7 @@ static bool is_main_process(void) {
 }
 
 static void boot(void) {
+    unsetenv("DYLD_INSERT_LIBRARIES");
     g_live = true;
     g_task = mach_task_self();
     // 找 Resources/wechat.dylib 的 image
